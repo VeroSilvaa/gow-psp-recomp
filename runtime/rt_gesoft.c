@@ -3,6 +3,10 @@
  * Behaviour follows PPSSPP's software renderer (GPU/Software v1.20.4: TransformUnit,
  * Lighting, Clipper, Rasterizer, Sampler, DrawPixel, FuncId; GPU/GPUState.h); the code
  * here is an independent C implementation of those semantics. */
+#ifdef __linux__
+#define _GNU_SOURCE  /* sched_getaffinity */
+#include <sched.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +14,9 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>  /* worker threads; included before the R macro below */
+#else
+#include <pthread.h>
+#include <unistd.h>
 #endif
 
 #include "rt_ge_internal.h"
@@ -221,6 +228,7 @@ typedef struct {
 
 typedef struct {
     int through, light, fog, readuv, uvgen, projmode, negnrm, world_to_clip, clamp, needs_normal;
+    int flat;  /* drawn flat, in pixels of the PSP's screen, in a wide window: rt_gpu_draw narrows it, as through mode */
     float m[16], posfog[4], scale[3], add[3], uscale, vscale, uoff, voff;
     int offx, offy;
     Light l[4];
@@ -280,14 +288,14 @@ static void setup_lighting(int has_color) {
     X.add_c1 = !(D(GE_CMD_LIGHTMODE) & 1) && X.any_spec;
 }
 
-static void do_lighting(Vtx *v, const float wp[3], const float wn[3]) {
+static void do_lighting(const XState *xs, int c0[4], int c1[3], const float wp[3], const float wn[3]) {
     int cf[4], fin[4], spec[4] = { 0, 0, 0, 0 };
-    uint32_t vc = (uint32_t)v->c0[0] | (uint32_t)v->c0[1] << 8 | (uint32_t)v->c0[2] << 16 | (uint32_t)v->c0[3] << 24;
+    uint32_t vc = (uint32_t)c0[0] | (uint32_t)c0[1] << 8 | (uint32_t)c0[2] << 16 | (uint32_t)c0[3] << 24;
     factor(cf, vc);
-    const int *mac = X.from_amb ? cf : X.mat_amb;
-    for (int i = 0; i < 4; i++) fin[i] = X.emissive[i] + ((mac[i] * X.base_amb[i]) >> 10);
+    const int *mac = xs->from_amb ? cf : xs->mat_amb;
+    for (int i = 0; i < 4; i++) fin[i] = xs->emissive[i] + ((mac[i] * xs->base_amb[i]) >> 10);
     for (int li = 0; li < 4; li++) {
-        const Light *l = &X.l[li];
+        const Light *l = &xs->l[li];
         if (!l->on) continue;
         float L[3] = { l->pos[0], l->pos[1], l->pos[2] }, attspot = 1.0f;
         if (!l->directional) {
@@ -306,25 +314,25 @@ static void do_lighting(Vtx *v, const float wp[3], const float wn[3]) {
         int a512 = scale512(attspot);
         for (int i = 0; i < 4; i++) fin[i] += (l->amb[i] * mac[i] * a512) >> 19;
         float df = dot3(L, wn);
-        if (l->powered) df = light_pow(df, X.spec_exp);
+        if (l->powered) df = light_pow(df, xs->spec_exp);
         if (df > 0.0f) {
-            const int *mdc = X.from_dif ? cf : X.mat_dif;
+            const int *mdc = xs->from_dif ? cf : xs->mat_dif;
             int d512 = scale512(attspot * df);
             for (int i = 0; i < 4; i++) fin[i] += (l->dif[i] * mdc[i] * d512) >> 19;
         }
         if (l->specular && df >= 0.0f) {
             float H[3] = { L[0], L[1], L[2] + 1.0f };
             normalize_or_001(H);
-            float sf = light_pow(dot3(H, wn), X.spec_exp);
+            float sf = light_pow(dot3(H, wn), xs->spec_exp);
             if (sf > 0.0f) {
-                const int *msc = X.from_spe ? cf : X.mat_spe;
+                const int *msc = xs->from_spe ? cf : xs->mat_spe;
                 int s512 = scale512(attspot * sf);
                 for (int i = 0; i < 4; i++) spec[i] += (l->spe[i] * msc[i] * s512) >> 19;
             }
         }
     }
-    for (int i = 0; i < 4; i++) v->c0[i] = iclamp(fin[i] + (X.add_c1 && i < 3 ? spec[i] : 0), 0, 255);
-    for (int i = 0; i < 3; i++) v->c1[i] = X.set_c1 ? iclamp(spec[i], 0, 255) : 0;
+    for (int i = 0; i < 4; i++) c0[i] = iclamp(fin[i] + (xs->add_c1 && i < 3 ? spec[i] : 0), 0, 255);
+    for (int i = 0; i < 3; i++) c1[i] = xs->set_c1 ? iclamp(spec[i], 0, 255) : 0;
 }
 
 /* --- transform -------------------------------------------------------------------- */
@@ -358,8 +366,12 @@ static void setup_transform(const VFmt *f) {
     /* --aspect (rt_gpu.c): a wider field of view, clip x drawn narrower, only into a framebuffer the
      * game shows (render-to-texture passes such as the shadow tiles keep their projection) */
     float sq = rt_gpu_aspect_squeeze();
-    if (sq != 1.0f && rt_gpu_shown_fb(VRAM | (D(GE_CMD_FRAMEBUFPTR) & 0x1FFFF0)))
-        for (int i = 0; i < 4; i++) X.m[i * 4] *= sq;
+    X.flat = 0;
+    if (sq != 1.0f && rt_gpu_shown_fb(VRAM | (D(GE_CMD_FRAMEBUFPTR) & 0x1FFFF0))) {
+        /* the HUD, and shades and mists over the whole picture, are drawn flat in pixels of the PSP's screen */
+        if (sq < 1.0f && ge.proj[11] == 0.0f && ge.proj[15] == 1.0f && fabsf(ge.proj[0] - 2.0f / 480.0f) < 1e-4f) X.flat = 1;
+        else for (int i = 0; i < 4; i++) X.m[i * 4] *= sq;
+    }
     if (X.fog) {
         float end = F(GE_CMD_FOG1), slope = F(GE_CMD_FOG2);
         X.posfog[0] = wv[2]; X.posfog[1] = wv[6]; X.posfog[2] = wv[10]; X.posfog[3] = wv[14] + end;
@@ -381,12 +393,20 @@ static void setup_transform(const VFmt *f) {
 #define SCREEN_BOUND (4095.0f + 15.5f / 16.0f)
 
 /* clip -> screen (ClipToScreen); returns 1 when the position is outside the drawable range */
-static int project(Vtx *v, int always_check) {
-    float sx = v->cx * X.scale[0] / v->cw + X.add[0];
-    float sy = v->cy * X.scale[1] / v->cw + X.add[1];
-    float sz = v->cz * X.scale[2] / v->cw + X.add[2];
+static int project(const XState *xs, Vtx *v, int always_check) {
+#ifdef __GNUC__
+    /* the three divisions at once, with the same results */
+    typedef float F4 __attribute__((vector_size(16)));
+    F4 r = (F4) { v->cx, v->cy, v->cz, 0 } * (F4) { xs->scale[0], xs->scale[1], xs->scale[2], 0 } / (F4) { v->cw, v->cw, v->cw, 1 } +
+           (F4) { xs->add[0], xs->add[1], xs->add[2], 0 };
+    float sx = r[0], sy = r[1], sz = r[2];
+#else
+    float sx = v->cx * xs->scale[0] / v->cw + xs->add[0];
+    float sy = v->cy * xs->scale[1] / v->cw + xs->add[1];
+    float sz = v->cz * xs->scale[2] / v->cw + xs->add[2];
+#endif
     int out = 0;
-    if (X.clamp) {
+    if (xs->clamp) {
         if ((always_check || v->cz > -v->cw) && (sx >= SCREEN_BOUND || sy >= SCREEN_BOUND || sx < 0 || sy < 0)) out = 1;
         sz = sz < 0.0f ? 0.0f : sz > 65535.0f ? 65535.0f : sz;
     } else if (sx > SCREEN_BOUND || sy >= SCREEN_BOUND || sx < 0 || sy < 0 || sz < 0.0f || sz >= 65536.0f) {
@@ -394,8 +414,8 @@ static int project(Vtx *v, int always_check) {
     }
     if (!(sx == sx) || !(sy == sy)) out = 1;  /* NaN */
     if (out) return 1;
-    v->x = (int)(sx * 16.0f + 0.375f - X.offx);
-    v->y = (int)(sy * 16.0f + 0.375f - X.offy);
+    v->x = (int)(sx * 16.0f + 0.375f - xs->offx);
+    v->y = (int)(sy * 16.0f + 0.375f - xs->offy);
     v->z = (int)sz;
     return 0;
 }
@@ -431,7 +451,7 @@ static void transform_vertex(const VFmt *f, const RawV *r, Vtx *v) {
     if (X.world_to_clip) { v3_m43(wp, r->pos, ge.world); v3_m44(clip, wp, X.m); }
     else v3_m44(clip, r->pos, X.m);
     v->cx = clip[0]; v->cy = clip[1]; v->cz = clip[2]; v->cw = clip[3];
-    if (project(v, 0)) { v->outside = 1; return; }
+    if (project(&X, v, 0)) { v->outside = 1; return; }
     v->fog = X.fog ? X.posfog[0] * r->pos[0] + X.posfog[1] * r->pos[1] + X.posfog[2] * r->pos[2] + X.posfog[3] : 1.0f;
     float wn[3] = { 0, 0, 1 };
     if (X.needs_normal) { n3_m43(wn, nrm, ge.world); normalize_or_001(wn); }
@@ -455,7 +475,7 @@ static void transform_vertex(const VFmt *f, const RawV *r, Vtx *v) {
         normalize_or_001(L);
         v->t = (dot3(L, wn) + 1.0f) / 2.0f;
     }
-    if (X.light) do_lighting(v, wp, wn);
+    if (X.light) do_lighting(&X, v->c0, v->c1, wp, wn);
 }
 
 /* --- rasterizer state ------------------------------------------------------------ */
@@ -1219,7 +1239,7 @@ static Job *new_job(uint32_t kind, int ymin, int ymax, int w16) {
 #ifdef _WIN32
 static long next_band(void) { return InterlockedIncrement(&g_next_band) - 1; }
 #else
-static long next_band(void) { return g_next_band++; }
+static long next_band(void) { return __atomic_fetch_add(&g_next_band, 1, __ATOMIC_RELAXED); }
 #endif
 
 /* Draws bands until none are left. */
@@ -1285,8 +1305,52 @@ static void run_parallel(void) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 #else
-static void start_threads(void) { g_nthreads = 1; }
-static void run_parallel(void) { run_jobs(0); }
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv_start = PTHREAD_COND_INITIALIZER, g_cv_done = PTHREAD_COND_INITIALIZER;
+static uint32_t g_gen, g_remaining;
+
+static void *worker(void *arg) {
+    int id = (int)(intptr_t)arg;
+    uint32_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_lock);
+        while (g_gen == seen) pthread_cond_wait(&g_cv_start, &g_lock);
+        seen = g_gen;
+        pthread_mutex_unlock(&g_lock);
+        run_jobs(id);
+        pthread_mutex_lock(&g_lock);
+        if (--g_remaining == 0) pthread_cond_signal(&g_cv_done);
+        pthread_mutex_unlock(&g_lock);
+    }
+    return NULL;
+}
+
+static void start_threads(void) {
+    const char *e = getenv("RT_GE_THREADS");
+    int want = e ? atoi(e) : (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (want < 1) want = 1;
+    if (want > MAX_THREADS) want = MAX_THREADS;
+    g_nthreads = 1;
+    for (int i = 1; i < want; i++) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, worker, (void *)(intptr_t)i)) break;
+        pthread_detach(t);
+        g_nthreads++;
+    }
+}
+
+static void run_parallel(void) {
+    if (g_nthreads == 1 || g_work < SMALL_QUEUE_PIXELS) { run_jobs(0); return; }
+    pthread_mutex_lock(&g_lock);
+    g_remaining = (uint32_t)(g_nthreads - 1);
+    g_gen++;
+    pthread_cond_broadcast(&g_cv_start);
+    pthread_mutex_unlock(&g_lock);
+    run_jobs(0);  /* the calling thread draws its share too */
+    pthread_mutex_lock(&g_lock);
+    while (g_remaining) pthread_cond_wait(&g_cv_done, &g_lock);
+    pthread_mutex_unlock(&g_lock);
+}
 #endif
 
 /* --- memory hazards between the queue and new work ------------------------------------
@@ -1458,15 +1522,18 @@ static void track_draw(const int *bbox, const float *srange) {
 /* Called before something reads [addr, addr+size) directly (e.g. LOADCLUT). */
 static int g_soft = 1, g_gpu;           /* which renderers draw */
 
+static void geo_drain(void);
 void ge_sync_read(uint32_t addr, uint32_t size, int why) {
     Region g = region_span(addr, addr + size);
     if (list_overlaps(&g_pw, &g)) ge_flush(why);
-    if (g_gpu && !g_soft) rt_gpu_sync_span(addr, size);  /* only the GPU has what was drawn there */
+    if (g_gpu && !g_soft && (addr & 0x0F000000) == VRAM) { geo_drain(); rt_gpu_sync_span(addr, size); }  /* only the GPU has what was drawn there */
 }
 
 /* Draws everything queued. Called at the end of each display list and before anything
  * that reads or changes memory the queued drawing may touch. */
+static void geo_drain(void);
 void ge_flush(int why) {
+    if (why == FLUSH_LIST_END) geo_drain();
     list_reset(&g_pw);
     list_reset(&g_pr);
     list_reset(&g_pr_ram);
@@ -1789,14 +1856,14 @@ static void draw_oriented(const Vtx *a, const Vtx *b, const Vtx *c, int cull) {
     else if (ar < 0 && cull == CULL_OFF) { j = new_job(JOB_TRI, ymin, ymax, w16); j->v[0] = *c; j->v[1] = *b; j->v[2] = *a; }
 }
 
-static void lerp_vtx(Vtx *o, float t, const Vtx *a, const Vtx *b) {
+static void lerp_vtx(const XState *xs, Vtx *o, float t, const Vtx *a, const Vtx *b) {
     o->cx = a->cx + (b->cx - a->cx) * t; o->cy = a->cy + (b->cy - a->cy) * t;
     o->cz = a->cz + (b->cz - a->cz) * t; o->cw = a->cw + (b->cw - a->cw) * t;
     o->s = a->s + (b->s - a->s) * t; o->t = a->t + (b->t - a->t) * t; o->q = a->q + (b->q - a->q) * t;
     o->fog = a->fog + (b->fog - a->fog) * t;
     for (int i = 0; i < 4; i++) o->c0[i] = (int)(a->c0[i] + (b->c0[i] - a->c0[i]) * t + 0.5f);
     for (int i = 0; i < 3; i++) o->c1[i] = (int)(a->c1[i] + (b->c1[i] - a->c1[i]) * t + 0.5f);
-    o->outside = project(o, 1);
+    o->outside = project(xs, o, 1);
 }
 
 static int outside_z(const Vtx *v, int *pos, int *neg) {
@@ -1836,8 +1903,8 @@ static void submit_tri(const Vtx *v0, const Vtx *v1, const Vtx *v2, const Vtx *p
         float dp = p->cz + p->cw, dq = q->cz + q->cw;
         if (dp >= 0) out[m++] = *p;
         if ((dp <= 0 && dq > 0) || (dp > 0 && dq <= 0)) {
-            if (dq < 0) lerp_vtx(&out[m++], dp / (dp - dq), p, q);
-            else lerp_vtx(&out[m++], dq / (dq - dp), q, p);
+            if (dq < 0) lerp_vtx(&X, &out[m++], dp / (dp - dq), p, q);
+            else lerp_vtx(&X, &out[m++], dq / (dq - dp), q, p);
         }
     }
     for (int i = 2; i < m; i++) draw_oriented(&out[0], &out[i - 1], &out[i], cull);
@@ -1892,6 +1959,8 @@ static void submit_line(const Vtx *a, const Vtx *b) {
     }
 }
 
+#include "rt_geo.h"
+
 /* --- PRIM --------------------------------------------------------------------------- */
 static Vtx *g_vtx;
 static int *g_map;
@@ -1914,6 +1983,7 @@ void ge_draw_prim(uint32_t op) {
     /* kept from the previous draw when no command since changed their inputs (ge_setup_dirty,
      * rt_ge.c). They go together: setup_raster reads the transform's uvgen. push_state only
      * rewrites fields of g_cur that it recomputes for every draw anyway. */
+    int dirty = ge_setup_dirty;
     if (ge_setup_dirty) {
         setup_transform(&f);
         setup_raster(&g_cur, f.through);
@@ -1925,6 +1995,10 @@ void ge_draw_prim(uint32_t op) {
     if (trace_list < 0) { const char *e = getenv("RT_GE_TRACE_LIST"); trace_list = e ? atoi(e) : 0; }
     int tracing = trace_list && (int)ge_stats.lists == trace_list;
     if (tracing) ge_flush(FLUSH_TRACE);
+    if (g_gpu && !g_soft) {
+        if (!tracing && !rtt_tracing() && geo_draw(&f, vbase, ibase, count, prim, dirty)) return;
+        geo_drain();
+    }
 
     /* transform each referenced vertex once */
     grow((void **)&g_map, &g_mapcap, count, sizeof(int));
@@ -1997,7 +2071,7 @@ void ge_draw_prim(uint32_t op) {
         push_state();
     }
     GpuDraw gd;
-    if (g_gpu) { gpu_setup(&gd); g_ngv = 0; g_pm = 1; }
+    if (g_gpu) { gpu_setup(&gd); gd.flat = X.flat; g_ngv = 0; g_pm = 1; }
 
     int cull = CULL_OFF;
     if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? CULL_CCW : CULL_CW;
@@ -2055,6 +2129,11 @@ void ge_block_transfer(uint32_t op) {
                           : region_span(src + sx * bpp, src + (sx + w) * bpp);
     Region rdst = dstride ? region_rect(dst, dstride * bpp, (int)(dx * bpp), (int)((dx + w) * bpp), (int)dy, (int)(dy + h - 1))
                           : region_span(dst + dx * bpp, dst + (dx + w) * bpp);
+    /* textures that a list copies from memory into free video memory, over a hundred a frame: nothing drawn or still to
+     * be drawn is there, and the draws waiting have their textures already */
+    if (g_soft || !g_gpu || (src & 0x0F000000) == VRAM || (dst & 0x0F000000) != VRAM || geo_draws_to(dstride * bpp) ||
+        rt_gpu_is_target(dst, dstride * bpp, (int)dx, (int)dy, (int)w, (int)h, (int)bpp))
+        geo_drain();
     if (g_soft && (list_overlaps(&g_pw, &rsrc) || list_overlaps(&g_pw, &rdst) || list_overlaps(&g_pr, &rdst) || list_overlaps(&g_pr_ram, &rdst)))
         ge_flush(FLUSH_TRANSFER);
     if (g_gpu)

@@ -50,6 +50,8 @@ VSOut vs_main(VSIn i) {
     float4 u_fogcol;
     float4 u_fixa;     // source factor applied here when both blend factors are fixed colours
     float4 u_zrange;   // x, y: min/max depth (0..1)
+    float4 u_part;     // F_PART: xy + uv * zw is the place in the render target that is the texture
+    float4 u_edge;     // F_PART: the least and most of it that belong to the texture
 };
 
 #define F_TEX 1u
@@ -61,6 +63,8 @@ VSOut vs_main(VSIn i) {
 #define F_ZRANGE 64u
 #define F_SRCFIX 128u
 #define F_TEXOPAQUE 256u  // texture from a 565 render target: no alpha
+
+#define F_PART 512u  // the texture is part of another render target, read in place
 
 bool alpha_test(uint func, uint a, uint ref) {
     switch (func) {
@@ -75,6 +79,34 @@ bool alpha_test(uint func, uint a, uint ref) {
     }
 }
 
+#ifdef FAST
+// The few kinds nearly every pixel is, each with only the work it needs, for phones (build_shaders.py, rt_gpu.c KEY_FAST):
+// no pixel dropped, no second colour. 1: texture times colour, 2: the same with fog, 3: colour alone.
+struct FastIn {
+    float4 pos : SV_Position;
+    float3 uvq : TEXCOORD0;
+    noperspective min16float4 c0 : COLOR0;
+    noperspective float4 c1 : COLOR1;
+    noperspective float fog : TEXCOORD1;
+};
+min16float4 fs_main(FastIn i) : SV_Target {
+    uint flags = u_mode.x;
+    min16float4 c = i.c0;
+#if FAST != 3
+    float2 uv = (flags & F_PROJ) != 0 ? i.uvq.xy / i.uvq.z : i.uvq.xy;
+    if ((flags & F_PART) != 0) uv = clamp(u_part.xy + uv * u_part.zw, u_edge.xy, u_edge.zw);
+    min16float4 t = (min16float4)u_tex.Sample(u_smp, uv);
+    if ((flags & (F_RGBA | F_TEXOPAQUE)) != F_RGBA) t.a = (min16float)1.0;
+    c *= t;
+    if ((flags & F_DOUBLE) != 0) c.rgb = min(c.rgb * (min16float)2.0, (min16float3)1.0);
+#endif
+#if FAST == 2
+    c.rgb = lerp((min16float3)u_fogcol.rgb, c.rgb, (min16float)saturate(i.fog));
+#endif
+    return c;
+}
+#else
+
 float4 fs_main(VSOut i) : SV_Target {
     uint flags = u_mode.x;
     if ((flags & F_ZRANGE) != 0 && (i.pos.z < u_zrange.x || i.pos.z > u_zrange.y)) discard;
@@ -82,6 +114,7 @@ float4 fs_main(VSOut i) : SV_Target {
     if ((flags & F_CLEAR) != 0) return c;
     if ((flags & F_TEX) != 0) {
         float2 uv = (flags & F_PROJ) != 0 ? i.uvq.xy / i.uvq.z : i.uvq.xy;
+        if ((flags & F_PART) != 0) uv = clamp(u_part.xy + uv * u_part.zw, u_edge.xy, u_edge.zw);
         float4 t = u_tex.Sample(u_smp, uv);
         if ((flags & F_TEXOPAQUE) != 0) t.a = 1.0;
         float k = (flags & F_DOUBLE) != 0 ? 2.0 : 1.0;
@@ -105,3 +138,4 @@ float4 fs_main(VSOut i) : SV_Target {
     if ((flags & F_SRCFIX) != 0) c.rgb *= u_fixa.rgb;
     return c;
 }
+#endif

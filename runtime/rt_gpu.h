@@ -38,6 +38,7 @@ typedef struct {
     uint32_t tex_addr, tex_pitch;      /*   address and bytes per row */
     int tex_bpp, tex_fmt, tex_w, tex_h;
     int through;                       /* through mode (2D: HUD, text, full-screen passes) */
+    int flat;                          /* the same drawn with an orthographic matrix, in a wide window */
     int pixel_mapped;                  /* through-mode sprites drawing texels 1:1 on pixels, at texel centres */
 } GpuDraw;
 
@@ -59,11 +60,14 @@ typedef struct {
     const char *texture_dump;  /* --texture-dump DIR: every new texture's picture as DIR/<key>.png */
     const char *texture_pack;  /* --texture-pack DIR: DIR/<key>.png replaces that texture (any size) */
     int tex_upscale;           /* --tex-upscale N: textures drawn N times larger with xBRZ (2..4; 1 off) */
+    int menu;                  /* the title menu is shown: the wide picture is the normal view stretched (its scene ends at the sides) */
+    int stretch;               /* --stretch: the picture over the whole window, whatever its shape */
     float aspect;              /* --aspect W:H: a wider picture (e.g. 21:9) or a narrower one (4:3); 0: the PSP's 480:272 */
     int crt;                   /* --crt: scanlines and a shadow mask over the picture in the window */
     int show_fps;              /* --show-fps: frame rate in a corner of the window (F3 switches it) */
     int show_input;            /* --show-input: the buttons and stick the game reads, bottom left (F2 switches it) */
     int low_power;             /* --gpu-power low: the integrated GPU of a PC with two (default: the fast one) */
+    const char *pipeline_cache; /* --pipeline-cache FILE: the pipelines used before are made at the start, not while playing */
     int hud_edges;             /* --hud-edges: wider than 16:9, the HUD at the window's edges (experimental) */
 } GpuOptions;
 extern GpuOptions rt_gpu_opt;  /* read by rt_gpu_init */
@@ -72,6 +76,7 @@ extern GpuOptions rt_gpu_opt;  /* read by rt_gpu_init */
  * --texture-pack DIR, --aspect W:H, --crt, --show-fps, --hud-edges, --gpu-power low|high at argv[*i]: 1 if it was one */
 int rt_gpu_option(int argc, char **argv, int *i);
 int rt_gpu_scale(void);        /* internal resolution scale in use */
+void rt_gpu_set_scale(int s);  /* changes it while the game runs (from the next frame) */
 /* --aspect: how much narrower the 3D view is drawn horizontally (480:272 over the aspect; 1: off),
  * and whether addr starts a framebuffer the game has shown (only those get the wider view) */
 float rt_gpu_aspect_squeeze(void);
@@ -94,6 +99,8 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n);
  * copy in PSP memory and _end after it: a source the GPU drew is copied on the GPU when the
  * destination is a GPU target too, or else read back into memory (readback: 1 when only the
  * GPU draws); a destination inside a GPU target is then updated from memory. */
+/* whether a rectangle of memory is part of a render target */
+int rt_gpu_is_target(uint32_t addr, uint32_t pitch, int x, int y, int w, int h, int bpp);
 void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32_t dst, uint32_t dpitch, int dx, int dy,
                            int w, int h, int bpp, int readback);
 void rt_gpu_transfer_end(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int h, int bpp);

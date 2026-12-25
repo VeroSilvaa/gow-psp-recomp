@@ -53,6 +53,11 @@ int rt_io_open_disc(const char *path) {
         g_hunk = (uint8_t *)malloc(g_hunk_bytes);
         g_disc_size = h->logicalbytes;
     } else {
+#ifndef _WIN32
+        /* "fd:N": a file already open (Android: the app may read a picked file only through its descriptor) */
+        if (!strncmp(path, "fd:", 3)) g_iso = fdopen(atoi(path + 3), "rb");
+        else
+#endif
         g_iso = fopen(path, "rb");
         if (!g_iso) { fprintf(stderr, "rt: cannot open disc image %s\n", path); return 0; }
         fseek64(g_iso, 0, SEEK_END);

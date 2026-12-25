@@ -3,6 +3,8 @@
 *.iso
 *.cso
 *.pbp
+*.apk
+*.aab
 re/dumps/
 re/out/recomp/*.bin
 re/out/*.vfpu.tsv

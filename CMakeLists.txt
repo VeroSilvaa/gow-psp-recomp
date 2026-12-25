@@ -69,12 +69,52 @@ gow_fetch_archive(libchdr rtissera/libchdr 47d794151b2b64f6aba60304e6480f4f5a2bc
 # SDL3 (zlib license): the game window, keyboard and gamepad input; pinned to release 3.4.16
 option(GOW_WINDOW "Build the SDL3 window and input (gow_rt --window)" ON)
 if(GOW_WINDOW AND NOT GOW_TOOLS_ONLY)
-  set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-  set(SDL_STATIC ON CACHE BOOL "" FORCE)
+  if(ANDROID)  # SDL's Java side loads libSDL3.so
+    set(SDL_SHARED ON CACHE BOOL "" FORCE)
+    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+  else()
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+  endif()
   set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
   set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
   gow_fetch_archive(SDL3 libsdl-org/SDL fa2c02bb6e21974a89ea9824bc53c9932abe5f9c
     d246967187a4f37cc850608dbaf5cff9d1df4d731259903d25539755cdfcc657)
+  # SDL begins every render pass over the whole texture, and a phone's chip then loads and stores all of it for a small
+  # draw. With this change its Vulkan backend takes the area from the device's property "gow.render_area" (rt_gpu.c).
+  set(_vk "${GOW_DEPS_DIR}/SDL3-fa2c02bb6e21974a89ea9824bc53c9932abe5f9c/src/gpu/vulkan/SDL_gpu_vulkan.c")
+  file(READ "${_vk}" _vk_text)
+  string(FIND "${_vk_text}" "gow.render_area" _vk_done)
+  if(_vk_done EQUAL -1)
+    set(_vk_layout_src oldLayout)
+    set(_vk_layout_dst newLayout)
+    set(_vk_at "    renderPassBeginInfo.renderArea.offset.y = 0;
+")
+    string(REPLACE "${_vk_at}" "${_vk_at}    {
+        const SDL_Rect *area = (const SDL_Rect *)SDL_GetPointerProperty(renderer->props, \"gow.render_area\", NULL);
+        if (area && area->w > 0 && area->h > 0) {
+            renderPassBeginInfo.renderArea.offset.x = area->x;
+            renderPassBeginInfo.renderArea.offset.y = area->y;
+            renderPassBeginInfo.renderArea.extent.width = SDL_min((Uint32)area->w, framebufferWidth - (Uint32)area->x);
+            renderPassBeginInfo.renderArea.extent.height = SDL_min((Uint32)area->h, framebufferHeight - (Uint32)area->y);
+        }
+    }
+" _vk_new "${_vk_text}")
+    # ... and it makes the vertices of the next pass wait for the pixels of the one before whenever a texture becomes
+    # readable, which leaves such a chip idle between passes. No vertex shader here reads a texture.
+    foreach(_vk_side src dst)
+      string(REPLACE "        ${_vk_side}Stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        memoryBarrier.${_vk_side}AccessMask = VK_ACCESS_SHADER_READ_BIT;
+        memoryBarrier.${_vk_layout_${_vk_side}} = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;" "        ${_vk_side}Stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        memoryBarrier.${_vk_side}AccessMask = VK_ACCESS_SHADER_READ_BIT;
+        memoryBarrier.${_vk_layout_${_vk_side}} = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;" _vk_new "${_vk_new}")
+    endforeach()
+    if(_vk_new STREQUAL _vk_text)
+      message(WARNING "SDL's Vulkan backend changed: render areas are not limited (slower on phones)")
+    else()
+      file(WRITE "${_vk}" "${_vk_new}")
+    endif()
+  endif()
 endif()
 
 # ATRAC3/ATRAC3+ decoder for sceAtrac3plus: PPSSPP's ext/at3_standalone (FFmpeg's decoders
@@ -176,7 +216,9 @@ if(MSVC)
   target_compile_definitions(openh264_dec PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
   target_compile_options(openh264_dec PRIVATE -O2 -w)
-  target_link_libraries(openh264_dec PRIVATE pthread)
+  if(NOT ANDROID)  # in the C library there
+    target_link_libraries(openh264_dec PRIVATE pthread)
+  endif()
 endif()
 
 # PGD decryption (Ghost of Sparta's encrypted data files, sceIoIoctl 0x04100001): PPSSPP's
@@ -256,7 +298,15 @@ else()
   target_compile_options(xbrz PRIVATE -O2 -w)
 endif()
 
-add_executable(gow_rt
+# Sources of the game program: a program of its own, or on Android a library per game that SDL's activity loads
+if(ANDROID)
+  set(GOW_LIB_NAME "main" CACHE STRING "Name of the game's library (without lib and .so)")
+  add_library(gow_rt SHARED runtime/rt_android.c)
+  set_source_files_properties(runtime/rt_main.c PROPERTIES COMPILE_DEFINITIONS "main=gow_main")
+else()
+  add_executable(gow_rt)
+endif()
+target_sources(gow_rt PRIVATE
   runtime/rt_atrac.c
   runtime/rt_audio.c
   runtime/rt_core.c
@@ -282,10 +332,16 @@ add_executable(gow_rt
   $<$<PLATFORM_ID:Windows>:runtime/gow_rt.rc>
   ${GEN_SOURCES})
 set_target_properties(gow_rt PROPERTIES OUTPUT_NAME "gow_rt_${GAME}" C_STANDARD 11)
+if(ANDROID)
+  set_target_properties(gow_rt PROPERTIES OUTPUT_NAME "${GOW_LIB_NAME}" C_VISIBILITY_PRESET hidden CXX_VISIBILITY_PRESET hidden)
+  target_link_libraries(gow_rt PRIVATE log android)
+  target_link_options(gow_rt PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,max-page-size=16384)
+  target_compile_options(gow_rt PRIVATE -ffunction-sections -fno-stack-protector)
+endif()
 target_include_directories(gow_rt PRIVATE runtime "${GEN_DIR}")
 target_link_libraries(gow_rt PRIVATE chdr-static at3_standalone openh264_dec libkirk xbrz)
 if(GOW_WINDOW)
-  target_link_libraries(gow_rt PRIVATE SDL3::SDL3-static)
+  target_link_libraries(gow_rt PRIVATE $<IF:$<BOOL:${ANDROID}>,SDL3::SDL3-shared,SDL3::SDL3-static>)
   target_compile_definitions(gow_rt PRIVATE GOW_HAVE_SDL)
 endif()
 
@@ -302,6 +358,10 @@ if(MSVC)
 else()
   target_compile_options(gow_rt PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -Wno-unused-label)
   target_link_libraries(gow_rt PRIVATE m)
+  if(ANDROID_ABI STREQUAL "arm64-v8a")  # the fast cores of the phones this is for; it still runs on any
+    target_compile_options(gow_rt PRIVATE -mtune=cortex-a76)
+    set_source_files_properties(runtime/rt_gesoft.c runtime/rt_ge.c runtime/rt_gpu.c PROPERTIES COMPILE_OPTIONS "-O3")
+  endif()
 endif()
 
 # MinGW (the launcher's portable llvm-mingw toolchain): link the C/C++ runtimes statically so the game exes run

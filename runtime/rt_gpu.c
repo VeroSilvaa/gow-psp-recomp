@@ -39,9 +39,11 @@
 #include "rt_frames.h"
 #include "rt_gpu.h"
 #include "rt_host.h"
+#include "rt_live.h"
 #include "rt_xbrz.h"
 
 GpuOptions rt_gpu_opt;
+RtLive rt_live;
 
 /* --res-scale N and the other graphics options (options parsing for rt_main.c) */
 int rt_gpu_option(int argc, char **argv, int *i) {
@@ -49,6 +51,7 @@ int rt_gpu_option(int argc, char **argv, int *i) {
     GpuOptions *o = &rt_gpu_opt;
     if (!strcmp(a, "--fxaa")) { o->fxaa = 1; return 1; }
     if (!strcmp(a, "--vsync")) { o->vsync = 1; return 1; }
+    if (!strcmp(a, "--stretch")) { o->stretch = 1; return 1; }
     if (!strcmp(a, "--crt")) { o->crt = 1; return 1; }
     if (!strcmp(a, "--show-fps")) { o->show_fps = 1; return 1; }
     if (!strcmp(a, "--show-input")) { o->show_input = 1; return 1; }
@@ -70,9 +73,10 @@ int rt_gpu_option(int argc, char **argv, int *i) {
     else if (!strcmp(a, "--paper-white")) o->paper_white = (float)atof(v);
     else if (!strcmp(a, "--peak-nits")) o->peak_nits = (float)atof(v);
     else if (!strcmp(a, "--sharpen")) o->sharpen = (float)atof(v);
-    else if (!strcmp(a, "--fps")) o->fps = (float)atof(v);
+    else if (!strcmp(a, "--fps")) o->fps = !strcmp(v, "auto") ? -1.0f : (float)atof(v);  /* -1: the best rate the device holds (rt_host.c) */
     else if (!strcmp(a, "--texture-dump")) o->texture_dump = v;
     else if (!strcmp(a, "--texture-pack")) o->texture_pack = v;
+    else if (!strcmp(a, "--pipeline-cache")) o->pipeline_cache = v;
     else if (!strcmp(a, "--tex-upscale")) o->tex_upscale = atoi(v) < 1 ? 1 : atoi(v) > 4 ? 4 : atoi(v);
     else if (!strcmp(a, "--gpu-power")) o->low_power = !strcmp(v, "low");
     else if (!strcmp(a, "--aspect")) {  /* W:H or a number */
@@ -89,6 +93,8 @@ int rt_gpu_option(int argc, char **argv, int *i) {
 #include <SDL3/SDL.h>
 
 #include "gpu_shaders.h"
+#include "gpu_shader_solid.h"
+#include "gpu_shader_fast.h"
 
 #define DISP_W 480
 #define DISP_H 272
@@ -99,6 +105,7 @@ int rt_gpu_option(int argc, char **argv, int *i) {
 #define TEX_SLOTS 16384  /* power of two */
 #define F_SRCFIX 128u
 #define F_TEXOPAQUE 256u
+#define F_PART 512u       /* the texture is part of another target, read in place */
 #define VRAM_LO 0x04000000u
 #define VRAM_HI 0x04200000u
 
@@ -121,10 +128,10 @@ typedef struct { uint64_t key; SDL_GPUTexture *tex; int w, h; uint64_t used; int
 typedef struct { uint64_t key; SDL_GPUGraphicsPipeline *p; } Pipe;
 typedef struct { uint32_t key; SDL_GPUSampler *s; } Samp;
 /* pooled textures: render-to-texture snapshots, staging for scaled uploads */
-typedef struct { SDL_GPUTexture *tex; int w, h, busy, target, x, y; uint32_t version; uint64_t used; } Snap;
+typedef struct { SDL_GPUTexture *tex; int w, h, busy, target, x, y, dx0, dy0, dx1, dy1, c[4]; uint32_t version; uint64_t batch; size_t cmd; uint64_t used; } Snap;
 
 /* layout of FragmentUniforms in ge.hlsl */
-typedef struct { uint32_t mode[4]; float env[4], fogcol[4], fixa[4], zrange[4]; } FragU;
+typedef struct { uint32_t mode[4]; float env[4], fogcol[4], fixa[4], zrange[4], part[4], edge[4]; } FragU;
 /* layout of PostUniforms in post.hlsl */
 typedef struct { float src[4], size[4]; uint32_t mode[4]; float p0[4], p1[4]; } PostU;
 enum { P_COPY, P_BOX, P_FXAA, P_CAS, P_PRESENT };
@@ -144,13 +151,15 @@ typedef struct {
     uint32_t first, count, offset; /* draw: vertices; upload: staged bytes */
     int stencil, stencil_ref;
     FragU fu;
+    int ax0, ay0, ax1, ay1;    /* the part of the target it can touch */
 } Cmd;
 
 typedef struct { SDL_GPUTexture *tex; uint32_t offset; int w, h, level; } Upload;
 
 static SDL_GPUDevice *g_dev;
 static SDL_Window *g_win;
-static SDL_GPUShader *g_vs, *g_fs, *g_post_vs, *g_post_fs;
+static SDL_Rect g_area;  /* where the next render pass draws; no width: the whole texture (pass_area) */
+static SDL_GPUShader *g_vs, *g_fs, *g_fs_solid, *g_fs_fast[4], *g_post_vs, *g_post_fs;
 static SDL_GPUTextureFormat g_dsfmt, g_swfmt;
 static SDL_GPUSampleCount g_sc = SDL_GPU_SAMPLECOUNT_1;
 static int g_scale = 1, g_fx_scale = 1, g_samples = 1;
@@ -188,7 +197,7 @@ static SDL_GPUTransferBuffer *g_tbuf;
 static uint32_t g_tbuf_size, g_voff;
 static SDL_GPUTexture *g_rb, *g_post[2];  /* 1x readback staging; post-processing at the internal resolution */
 static int g_rb_w, g_rb_h, g_post_w, g_post_h;
-static SDL_GPUTexture *g_release[64];     /* released once the frame that still uses them is submitted */
+static SDL_GPUTexture *g_release[MAX_TARGETS * 3];     /* released once the frame that still uses them is submitted */
 static int g_nrelease;
 static uint32_t g_disp[16];               /* framebuffer addresses shown so far */
 static int g_ndisp;
@@ -218,10 +227,12 @@ int rt_gpu_capture_full(void) { return g_dev && (g_scale > 1 || rt_gpu_opt.fxaa 
 /* --aspect: the window shows the 480x272 picture stretched to W:H, so the 3D view is drawn that
  * much narrower (a wider field of view: rt_gesoft.c scales clip x), and the HUD is drawn narrower
  * around the centre to keep its shape (pillarboxed, rt_gpu_draw) */
-float rt_gpu_aspect_squeeze(void) {
+static float window_squeeze(void) {
     float a = rt_gpu_opt.aspect;
     return g_dev && a > 0 && (a < 1.76f || a > 1.77f) ? ((float)DISP_W / DISP_H) / a : 1.0f;
 }
+
+float rt_gpu_aspect_squeeze(void) { return rt_gpu_opt.menu ? 1.0f : window_squeeze(); }
 
 int rt_gpu_shown_fb(uint32_t addr) {
     for (int i = 0; i < g_ndisp; i++) if (g_disp[i] == addr) return 1;
@@ -341,6 +352,8 @@ static void setup_swapchain(void) {
 }
 
 static void pack_index(void);
+static void early_pipelines(void);
+static void fences_start(void);
 
 /* rt_gpu_init failed after the device was made: drop it, so that rt_gpu_active() says no and the
  * software renderer can take over (rt_host_init) */
@@ -359,14 +372,28 @@ int rt_gpu_init(void *window, const char *driver) {
     SDL_SetBooleanProperty(dp, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
     SDL_SetBooleanProperty(dp, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, getenv("RT_GPU_DEBUG") != NULL);
     SDL_SetBooleanProperty(dp, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, rt_gpu_opt.low_power != 0);
+#ifdef __ANDROID__
+    /* SDL refuses a device that lacks any of these unless told they are not needed; phones' chips (Mali) lack some, and
+     * nothing here uses them */
+    SDL_SetBooleanProperty(dp, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+    SDL_SetBooleanProperty(dp, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
+    SDL_SetBooleanProperty(dp, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+#endif
     if (driver) SDL_SetStringProperty(dp, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, driver);
     g_dev = SDL_CreateGPUDeviceWithProperties(dp);
     SDL_DestroyProperties(dp);
     if (!g_dev) { fprintf(stderr, "[gpu] SDL_CreateGPUDevice: %s\n", SDL_GetError()); return 0; }
+    SDL_SetPointerProperty(SDL_GetGPUDeviceProperties(g_dev), "gow.render_area", &g_area);
     SDL_GPUShaderFormat fmts = SDL_GetGPUShaderFormats(g_dev);
     SDL_GPUShaderFormat use = (fmts & SDL_GPU_SHADERFORMAT_SPIRV) ? SDL_GPU_SHADERFORMAT_SPIRV : SDL_GPU_SHADERFORMAT_DXIL;
     g_vs = make_shader(use, SDL_GPU_SHADERSTAGE_VERTEX, ge_vs_spirv, sizeof(ge_vs_spirv), ge_vs_dxil, sizeof(ge_vs_dxil), 0, 1);
     g_fs = make_shader(use, SDL_GPU_SHADERSTAGE_FRAGMENT, ge_fs_spirv, sizeof(ge_fs_spirv), ge_fs_dxil, sizeof(ge_fs_dxil), 1, 1);
+    if (use == SDL_GPU_SHADERFORMAT_SPIRV) {
+        g_fs_fast[1] = make_shader(use, SDL_GPU_SHADERSTAGE_FRAGMENT, ge_fs_fast1_spirv, sizeof(ge_fs_fast1_spirv), NULL, 0, 1, 1);
+        g_fs_fast[2] = make_shader(use, SDL_GPU_SHADERSTAGE_FRAGMENT, ge_fs_fast2_spirv, sizeof(ge_fs_fast2_spirv), NULL, 0, 1, 1);
+        g_fs_fast[3] = make_shader(use, SDL_GPU_SHADERSTAGE_FRAGMENT, ge_fs_fast3_spirv, sizeof(ge_fs_fast3_spirv), NULL, 0, 1, 1);
+        g_fs_solid = make_shader(use, SDL_GPU_SHADERSTAGE_FRAGMENT, ge_fs_solid_spirv, sizeof(ge_fs_solid_spirv), NULL, 0, 1, 1);
+    }
     g_post_vs = make_shader(use, SDL_GPU_SHADERSTAGE_VERTEX, post_vs_spirv, sizeof(post_vs_spirv), post_vs_dxil, sizeof(post_vs_dxil), 0, 0);
     g_post_fs = make_shader(use, SDL_GPU_SHADERSTAGE_FRAGMENT, post_fs_spirv, sizeof(post_fs_spirv), post_fs_dxil, sizeof(post_fs_dxil), 1, 1);
     if (!g_vs || !g_fs || !g_post_vs || !g_post_fs) return drop_device();
@@ -410,6 +437,8 @@ int rt_gpu_init(void *window, const char *driver) {
         setup_swapchain();
     }
     pack_index();
+    early_pipelines();
+    if (g_win) fences_start();
     printf("[gpu] SDL GPU device: %s, %s shaders%s\n", SDL_GetGPUDeviceDriver(g_dev),
            use == SDL_GPU_SHADERFORMAT_SPIRV ? "SPIR-V" : "DXIL", window ? "" : " (headless)");
     {
@@ -592,8 +621,9 @@ static int new_target(uint32_t addr, uint32_t pitch, int bpp, int fmt) {
 static void rescale_target(int ti) {
     Target *t = &g_targets[ti];
     int s = t->want_s, os = t->s;
+    if (s && s != os && g_nrelease + 3 > (int)(sizeof(g_release) / sizeof(g_release[0]))) return;  /* full: after the next frame */
     t->want_s = 0;
-    if (!s || s == os || g_nrelease + 3 > (int)(sizeof(g_release) / sizeof(g_release[0]))) return;
+    if (!s || s == os) return;
     SDL_GPUTexture *old[3] = { t->tex, t->ds, t->ms };
     t->s = s;
     if (!target_textures(t)) {
@@ -605,6 +635,15 @@ static void rescale_target(int ti) {
     record_blit(old[0], -1, 0, 0, t->w * os, t->h * os, t->tex, 0, 0, t->w * s, t->h * s, SDL_GPU_FILTER_LINEAR);
     unresolve(ti, 0, 0, t->w, t->h);
     t->version++;
+}
+
+void rt_gpu_set_scale(int s) {
+    s = s < 1 ? 1 : s > 8 ? 8 : s;
+    if (!g_dev || s == g_scale) return;
+    if (g_fx_scale == g_scale || g_fx_scale > s) g_fx_scale = s;
+    g_scale = s;
+    for (int i = 0; i < g_ntargets; i++) g_targets[i].want_s = s;
+    printf("[gpu] internal resolution %dx (%dx%d) from here\n", s, DISP_W * s, DISP_H * s);
 }
 
 /* Position of addr in target t when it uses this pitch and pixel size. */
@@ -661,13 +700,20 @@ static int target_for_rect(uint32_t base, uint32_t pitch, int bpp, int x, int y,
     return best;
 }
 
+/* Snapshots remember what was drawn over since they were taken (dx0..dy1), and serve draws that read none of it. (The games' glow works in one buffer: it draws from one
+ * part of it into another, over and over, and needs one copy for all of that.) */
 static void mark_written(Target *t, int x0, int y0, int x1, int y1) {
     x0 = imax(x0, 0); y0 = imax(y0, 0); x1 = imin(x1, t->w); y1 = imin(y1, t->h);
     if (x1 <= x0 || y1 <= y0) return;
     t->ux0 = imin(t->ux0, x0); t->uy0 = imin(t->uy0, y0);
     t->ux1 = imax(t->ux1, x1); t->uy1 = imax(t->uy1, y1);
     t->seq = ++g_seq;
-    t->version++;
+    for (int i = 0; i < g_nsnaps; i++) {
+        Snap *p = &g_snaps[i];
+        if (!p->busy || p->target != (int)(t - g_targets)) continue;
+        p->dx0 = imin(p->dx0, x0 - p->x); p->dy0 = imin(p->dy0, y0 - p->y);
+        p->dx1 = imax(p->dx1, x1 - p->x); p->dy1 = imax(p->dy1, y1 - p->y);
+    }
 }
 
 int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
@@ -709,7 +755,36 @@ void rt_gpu_debug_compare_texture(uint32_t addr, uint32_t pitch, int bpp, int fm
 }
 
 static int pipeline(uint64_t key);
+#define KEY_FAST(kind) ((uint64_t)(kind) << 52)  /* one of the short pixel shaders (ge.hlsl, FAST) */
+#define KEY_NO_DEPTH (1ull << 51)  /* for a pass without a depth-stencil buffer (needs_depth) */
+#define KEY_SOLID (1ull << 50)  /* no pixel is dropped by the shader: the chip may settle depth before shading */
+static void note_pipeline(uint64_t key);
 static SDL_GPUSampler *sampler_for(const GpuDraw *d);
+
+static void gpu_out_of_memory(const char *what);
+/* Vertices are written straight into the mapped upload buffer (write only: a phone's may be slow to read). */
+static void verts_room(size_t n) {
+    if (g_verts && g_nverts + n <= g_vcap) return;
+    size_t need = g_nverts + n;
+    uint32_t bytes = (uint32_t)(need * sizeof(GpuVertex));
+    SDL_GPUTransferBuffer *old = g_verts ? g_tbuf : NULL;
+    if (bytes > g_tbuf_size) {
+        if (g_tbuf && !old) SDL_ReleaseGPUTransferBuffer(g_dev, g_tbuf);
+        g_tbuf_size = bytes < 4u << 20 ? 6u << 20 : bytes + bytes / 2;
+        SDL_GPUTransferBufferCreateInfo ti = { SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, g_tbuf_size, 0 };
+        g_tbuf = SDL_CreateGPUTransferBuffer(g_dev, &ti);
+        if (!g_tbuf) gpu_out_of_memory("creating the upload buffer");
+    }
+    GpuVertex *p = SDL_MapGPUTransferBuffer(g_dev, g_tbuf, true);
+    if (!p) gpu_out_of_memory("mapping the upload buffer");
+    if (old) {
+        memcpy(p, g_verts, g_nverts * sizeof(GpuVertex));
+        SDL_UnmapGPUTransferBuffer(g_dev, old);
+        SDL_ReleaseGPUTransferBuffer(g_dev, old);
+    }
+    g_verts = p;
+    g_vcap = g_tbuf_size / sizeof(GpuVertex);
+}
 
 /* Records a quad over [x0, x1) x [y0, y1) of target ti in one colour (shader clear mode: the
  * vertex colour as is), with the pipeline of `key`. */
@@ -717,7 +792,8 @@ static void record_quad(int ti, int x0, int y0, int x1, int y1, uint32_t rgba, u
     static GpuDraw plain;
     Cmd *c = new_cmd(CMD_DRAW);
     c->target = ti;
-    c->pipe = pipeline(key);
+    c->pipe = pipeline(key | KEY_SOLID);
+    c->ax0 = x0; c->ay0 = y0; c->ax1 = x1; c->ay1 = y1;
     c->stencil = stencil;
     c->stencil_ref = sref;
     c->scissor.x = x0; c->scissor.y = y0; c->scissor.w = x1 - x0; c->scissor.h = y1 - y0;
@@ -726,7 +802,7 @@ static void record_quad(int ti, int x0, int y0, int x1, int y1, uint32_t rgba, u
     c->blend_const.a = 1;
     c->first = (uint32_t)g_nverts;
     c->count = 6;
-    grow((void **)&g_verts, &g_vcap, g_nverts + 6, sizeof(GpuVertex));
+    verts_room(6);
     static const int cx[6] = { 0, 1, 0, 0, 1, 1 }, cy[6] = { 0, 0, 1, 1, 0, 1 };
     for (int i = 0; i < 6; i++) {
         GpuVertex *o = &g_verts[g_nverts++];
@@ -759,27 +835,49 @@ static void record_resolve(int ti) {
 
 /* A copy of the w x h region at (x, y) of target ti (PSP pixels) as it is at this point of the
  * frame, at the target's scale. */
-static SDL_GPUTexture *snapshot(int ti, int x, int y, int w, int h) {
+/* the copy of a snapshot taken at (x, y) of t: only part n of it */
+static uint64_t g_batch;  /* counts the submissions: commands recorded before are gone */
+static void copy_part(Cmd *c, const Target *t, int x, int y, const int n[4]) {
+    int s = t->s;
+    c->sx = (x + n[0]) * s; c->sy = (y + n[1]) * s;
+    c->dx = n[0] * s; c->dy = n[1] * s;
+    c->w = (imin(n[2], t->w - x) - n[0]) * s;
+    c->h = (imin(n[3], t->h - y) - n[1]) * s;
+}
+
+/* need: the part a draw reads (x0, y0, x1, y1 in it), or NULL: all */
+static SDL_GPUTexture *snapshot(int ti, int x, int y, int w, int h, const int *need) {
     Target *t = &g_targets[ti];
     int s = t->s;
     record_resolve(ti);
+    const int all[4] = { 0, 0, w, h }, *n = need ? need : all;
     for (int i = 0; i < g_nsnaps; i++) {
-        const Snap *p = &g_snaps[i];
-        if (p->busy && p->target == ti && p->version == t->version && p->x == x && p->y == y && p->w == w * s && p->h == h * s) return p->tex;
+        Snap *p = &g_snaps[i];
+        if (!p->busy || p->target != ti || p->version != t->version || p->x != x || p->y != y || p->w != w * s || p->h != h * s ||
+            (n[0] < p->dx1 && n[2] > p->dx0 && n[1] < p->dy1 && n[3] > p->dy0)) continue;
+        if (n[0] >= p->c[0] && n[1] >= p->c[1] && n[2] <= p->c[2] && n[3] <= p->c[3]) return p->tex;
+        if (p->batch != g_batch) continue;
+        /* more of it than was copied: the copy, still only recorded, takes that too */
+        p->c[0] = imin(p->c[0], n[0]); p->c[1] = imin(p->c[1], n[1]); p->c[2] = imax(p->c[2], n[2]); p->c[3] = imax(p->c[3], n[3]);
+        copy_part(&g_cmds[p->cmd], t, x, y, p->c);
+        return p->tex;
     }
     Snap *p = pool_get(w * s, h * s, 1);
     if (!p) return NULL;
     p->target = ti;
     p->version = t->version;
+    p->dx0 = p->dy0 = 1 << 20;
+    p->dx1 = p->dy1 = -(1 << 20);
     p->x = x;
     p->y = y;
     Cmd *c = new_cmd(CMD_COPY);
     c->tex = t->tex;
     c->src_target = ti;
-    c->sx = x * s; c->sy = y * s;
     c->dst = p->tex;
-    c->w = imin(w, t->w - x) * s;
-    c->h = imin(h, t->h - y) * s;
+    p->cmd = g_ncmds - 1;
+    p->batch = g_batch;
+    memcpy(p->c, n, sizeof(p->c));
+    copy_part(c, t, x, y, n);
     g_st.snapshots++;
     return p->tex;
 }
@@ -852,7 +950,8 @@ static int pipeline(uint64_t key) {
     SDL_GPUGraphicsPipelineCreateInfo ci;
     memset(&ci, 0, sizeof(ci));
     ci.vertex_shader = g_vs;
-    ci.fragment_shader = g_fs;
+    int fast = (int)(key >> 52) & 3;
+    ci.fragment_shader = fast && g_fs_fast[fast] ? g_fs_fast[fast] : (key & KEY_SOLID) && g_fs_solid ? g_fs_solid : g_fs;
     ci.vertex_input_state.vertex_buffer_descriptions = &vb;
     ci.vertex_input_state.num_vertex_buffers = 1;
     ci.vertex_input_state.vertex_attributes = va;
@@ -882,11 +981,93 @@ static int pipeline(uint64_t key) {
     ci.target_info.num_color_targets = 1;
     ci.target_info.depth_stencil_format = g_dsfmt;
     ci.target_info.has_depth_stencil_target = true;
+    if (key & KEY_NO_DEPTH) {
+        memset(&ci.depth_stencil_state, 0, sizeof(ci.depth_stencil_state));
+        ci.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+        ci.target_info.has_depth_stencil_target = false;
+    }
     g_pipes[g_npipes].key = key;
     g_pipes[g_npipes].p = SDL_CreateGPUGraphicsPipeline(g_dev, &ci);
     if (!g_pipes[g_npipes].p) fprintf(stderr, "[gpu] pipeline %llX: %s\n", (unsigned long long)key, SDL_GetError());
     g_st.pipelines++;
+    note_pipeline(key);
     return g_npipes++;
+}
+
+/* --pipeline-cache FILE: one key per line. A phone's driver takes 10 to 100 ms for a pipeline, a stutter when it is
+ * made the moment a new effect appears: those used before are made at the start. */
+static int g_pipes_early;
+static void note_pipeline(uint64_t key) {
+    if (g_pipes_early || !rt_gpu_opt.pipeline_cache) return;
+    atomic_fetch_add(&rt_live.pipelines, 1);
+    FILE *f = fopen(rt_gpu_opt.pipeline_cache, "a");
+    if (!f) return;
+    fprintf(f, "%llX\n", (unsigned long long)key);
+    fclose(f);
+}
+static void early_pipelines(void) {
+    FILE *f = rt_gpu_opt.pipeline_cache ? fopen(rt_gpu_opt.pipeline_cache, "r") : NULL;
+    if (!f) return;
+    uint64_t t0 = SDL_GetTicksNS();
+    char line[64];
+    g_pipes_early = 1;
+    while (fgets(line, sizeof(line), f)) {
+        uint64_t key = strtoull(line, NULL, 16);
+        if (key && !(key >> 54)) pipeline(key);
+    }
+    g_pipes_early = 0;
+    fclose(f);
+    printf("[gpu] pipeline cache %s: %d pipelines made in advance (%llu ms)\n", rt_gpu_opt.pipeline_cache, g_npipes,
+           (unsigned long long)((SDL_GetTicksNS() - t0) / 1000000));
+}
+
+/* --- time of the graphics chip ----------------------------------------------------------
+ * SDL GPU has no timestamps: a thread waits for the fence of each frame's drawing. The chip works on one frame at a
+ * time, so a frame took from its submission, or from the end of the one before, to its fence. The picture for the
+ * window goes in a submission of its own, which may wait for the display and is not counted. */
+#define FENCES 16
+static struct { SDL_GPUFence *f; uint64_t at; } g_fences[FENCES];
+static int g_fence_head, g_fence_n, g_fence_stop;
+static SDL_Mutex *g_fence_lock;
+static SDL_Condition *g_fence_cv;
+static SDL_Thread *g_fence_thread;
+
+static int SDLCALL fence_main(void *arg) {
+    (void)arg;
+    uint64_t last = 0;
+    for (;;) {
+        SDL_LockMutex(g_fence_lock);
+        while (!g_fence_n && !g_fence_stop) SDL_WaitCondition(g_fence_cv, g_fence_lock);
+        if (!g_fence_n) { SDL_UnlockMutex(g_fence_lock); return 0; }
+        SDL_GPUFence *f = g_fences[g_fence_head].f;
+        uint64_t from = g_fences[g_fence_head].at;
+        SDL_UnlockMutex(g_fence_lock);
+        SDL_WaitForGPUFences(g_dev, true, &f, 1);
+        uint64_t now = SDL_GetTicksNS();
+        SDL_ReleaseGPUFence(g_dev, f);
+        if (from < last) from = last;
+        if (now > from) atomic_fetch_add(&rt_live.gpu_us, (now - from) / 1000);
+        last = now;
+        SDL_LockMutex(g_fence_lock);
+        g_fence_head = (g_fence_head + 1) % FENCES;
+        g_fence_n--;
+        SDL_UnlockMutex(g_fence_lock);
+    }
+}
+static void fences_start(void) {
+    g_fence_lock = SDL_CreateMutex();
+    g_fence_cv = SDL_CreateCondition();
+    g_fence_stop = 0;
+    g_fence_thread = SDL_CreateThread(fence_main, "gow gpu time", NULL);
+}
+static void fences_stop(void) {
+    if (!g_fence_thread) return;
+    SDL_LockMutex(g_fence_lock);
+    g_fence_stop = 1;
+    SDL_SignalCondition(g_fence_cv);
+    SDL_UnlockMutex(g_fence_lock);
+    SDL_WaitThread(g_fence_thread, NULL);
+    g_fence_thread = NULL;
 }
 
 /* the full-screen passes of post.hlsl, for a colour format and sample count */
@@ -1278,10 +1459,40 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
     /* texture: decoded from memory, or a snapshot of what the GPU drew there */
     SDL_GPUTexture *tex = NULL;
     uint32_t extra = 0;
+    float part_at[4] = { 0, 0, 0, 0 }, edge[4] = { 0, 0, 0, 0 };
     if (d->textured) {
         if (d->tex_target) {
             int tx = 0, ty = 0, s = target_for_texture(d->tex_addr, d->tex_pitch, d->tex_bpp, &tx, &ty);
-            if (s >= 0) tex = snapshot(s, tx, ty, d->tex_w, d->tex_h);
+            int inside_s = 0, inside_t = 0;  /* repeated, but no texel over the edge is read */
+            int need[4] = { 0, 0, d->tex_w, d->tex_h }, part = !(d->flags & GPU_F_PROJ);
+            if (part) {
+                /* the texels read, with room for the filter; a coordinate outside the texture wraps: all of it */
+                float u0 = 1e30f, v0 = 1e30f, u1 = -1e30f, v1 = -1e30f;
+                for (uint32_t i = 0; i < n; i++) {
+                    if (v[i].s < u0) u0 = v[i].s;
+                    if (v[i].s > u1) u1 = v[i].s;
+                    if (v[i].t < v0) v0 = v[i].t;
+                    if (v[i].t > v1) v1 = v[i].t;
+                }
+                if (u0 >= 0 && v0 >= 0 && u1 <= 1 && v1 <= 1) {
+                    inside_s = u0 * d->tex_w >= 0.5f && u1 * d->tex_w <= d->tex_w - 0.5f;
+                    inside_t = v0 * d->tex_h >= 0.5f && v1 * d->tex_h <= d->tex_h - 0.5f;
+                    need[0] = imax((int)(u0 * d->tex_w) - 1, 0); need[1] = imax((int)(v0 * d->tex_h) - 1, 0);
+                    need[2] = imin((int)(u1 * d->tex_w) + 2, d->tex_w); need[3] = imin((int)(v1 * d->tex_h) + 2, d->tex_h);
+                }
+            }
+            if (s >= 0 && s != ti && g_fs_solid && g_samples == 1 && (d->clampS || inside_s) && (d->clampT || inside_t)) {
+                /* another target than the one drawn into: read in place, no copy */
+                const Target *o = &g_targets[s];
+                float w = (float)o->w, h = (float)o->h, half = 0.5f / (float)o->s;
+                record_resolve(s);
+                o = &g_targets[s];
+                tex = o->tex;
+                extra |= F_PART;
+                part_at[0] = (float)tx / w; part_at[1] = (float)ty / h; part_at[2] = (float)d->tex_w / w; part_at[3] = (float)d->tex_h / h;
+                edge[0] = ((float)tx + half) / w; edge[1] = ((float)ty + half) / h;
+                edge[2] = ((float)imin(tx + d->tex_w, o->w) - half) / w; edge[3] = ((float)imin(ty + d->tex_h, o->h) - half) / h;
+            } else if (s >= 0) tex = snapshot(s, tx, ty, d->tex_w, d->tex_h, need);
             if (d->tex_fmt == 0) extra |= F_TEXOPAQUE;  /* 565 has no alpha */
             static long trace_frame = -2;
             if (trace_frame == -2) { const char *e = getenv("RT_GPU_TRACE_FRAME"); trace_frame = e ? atol(e) : -1; }
@@ -1332,6 +1543,17 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
     }
     uint64_t key = (d->blend ? 1u : 0) | ((uint64_t)sf << 1) | ((uint64_t)df << 5) | ((uint64_t)k_op[d->beq % 6] << 9) |
                    ((uint64_t)wmask << 12) | ((uint64_t)(d->zfunc & 7) << 16) | ((uint64_t)(d->zwrite ? 1 : 0) << 19) | skey << 20;
+    /* alpha tests 0 (never) and 2-7 drop pixels; 1 is "always" */
+    if (d->afunc == 1 && !(d->flags & GPU_F_ZRANGE)) {
+        key |= KEY_SOLID;
+        uint32_t second = 0;
+        for (uint32_t i = 0; i < n; i++) second |= (uint32_t)(v[i].c1[0] | v[i].c1[1] | v[i].c1[2]);
+        int textured = d->textured && tex && (d->flags & GPU_F_TEX);
+        if (!second && !srcfix && !(d->flags & GPU_F_CLEAR)) {
+            if (textured && d->texfunc == 0) key |= KEY_FAST(d->flags & GPU_F_FOG ? 2 : 1);
+            else if (!textured && !(d->flags & GPU_F_FOG)) key |= KEY_FAST(3);
+        }
+    }
     Cmd *c = new_cmd(CMD_DRAW);
     c->target = ti;
     c->pipe = pipeline(key);
@@ -1354,6 +1576,8 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
     color_f(d->fixa, c->fu.fixa);
     c->fu.zrange[0] = d->minz / 65535.0f;
     c->fu.zrange[1] = d->maxz / 65535.0f;
+    memcpy(c->fu.part, part_at, sizeof(part_at));
+    memcpy(c->fu.edge, edge, sizeof(edge));
     c->first = (uint32_t)g_nverts;
     c->count = n;
     SDL_Rect sc = c->scissor;
@@ -1366,25 +1590,26 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
         !memcmp(&p->fu, &c->fu, sizeof(c->fu))) {
         p->count += n;
         g_ncmds--;
+        c = p;
         g_st.merged++;
     }
-    grow((void **)&g_verts, &g_vcap, g_nverts + n, sizeof(GpuVertex));
+    verts_room(n);
     GpuVertex *o = g_verts + g_nverts;
     memcpy(o, v, n * sizeof(GpuVertex));
     float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
     for (uint32_t i = 0; i < n; i++) {
-        o[i].x += (float)ox;
-        o[i].y += (float)oy;
-        if (o[i].x < bx0) bx0 = o[i].x;
-        if (o[i].x > bx1) bx1 = o[i].x;
-        if (o[i].y < by0) by0 = o[i].y;
-        if (o[i].y > by1) by1 = o[i].y;
+        float vx = v[i].x + (float)ox, vy = v[i].y + (float)oy;
+        if (ox | oy) { o[i].x = vx; o[i].y = vy; }
+        if (vx < bx0) bx0 = vx;
+        if (vx > bx1) bx1 = vx;
+        if (vy < by0) by0 = vy;
+        if (vy > by1) by1 = vy;
     }
     /* --aspect: 2D on a shown framebuffer (HUD, text, markers placed over the 3D view) is drawn
      * narrower around the centre, as the 3D view is, so that the wider window gives it back its
      * shape. Not full-width passes (screen effects, fades), clears, or copies of render targets. */
     float sq = rt_gpu_aspect_squeeze();
-    if (sq != 1.0f && d->through && !d->tex_target && !(d->flags & GPU_F_CLEAR) && bx1 - bx0 < DISP_W - 8 && rt_gpu_shown_fb(t->addr)) {
+    if (sq != 1.0f && (d->through || d->flat) && !d->tex_target && !(d->flags & GPU_F_CLEAR) && bx1 - bx0 < DISP_W - 8 && rt_gpu_shown_fb(t->addr)) {
         float cx = (float)ox + DISP_W / 2.0f, cy = (float)oy + DISP_H / 2.0f;
         if (sq < 1.0f) {
             /* --hud-edges (experimental): 2D wholly in the left or right 35% keeps its shape at that edge of the wide
@@ -1393,16 +1618,22 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
             float ax = cx;
             if (rt_gpu_opt.hud_edges && bx1 < (float)ox + DISP_W * 0.35f) ax = (float)ox;
             else if (rt_gpu_opt.hud_edges && bx0 > (float)ox + DISP_W * 0.65f) ax = (float)ox + DISP_W;
-            for (uint32_t i = 0; i < n; i++) o[i].x = ax + (o[i].x - ax) * sq;
+            for (uint32_t i = 0; i < n; i++) o[i].x = ax + (v[i].x + (float)ox - ax) * sq;
         } else {
             /* a narrower window (4:3): the 3D view is cropped at the sides, and the HUD is drawn
              * lower in height by the same factor instead, so that it keeps its shape and stays whole */
-            for (uint32_t i = 0; i < n; i++) o[i].y = cy + (o[i].y - cy) / sq;
+            for (uint32_t i = 0; i < n; i++) o[i].y = cy + (v[i].y + (float)oy - cy) / sq;
         }
     }
     g_nverts += n;
     int wx0 = imax(x1, (int)bx0), wy0 = imax(y1, (int)by0), wx1 = imin(x2 + 1, (int)bx1 + 1), wy1 = imin(y2 + 1, (int)by1 + 1);
     if (sc.w && sc.h) mark_written(t, wx0, wy0, wx1, wy1);
+    if (!c->ax1) { c->ax0 = c->ay0 = 1 << 20; }
+    if (wx1 > wx0 && wy1 > wy0) {
+        /* 2D that --aspect moved: wherever the scissor allows */
+        c->ax0 = imin(c->ax0, sq != 1.0f ? x1 : wx0); c->ay0 = imin(c->ay0, sq != 1.0f ? y1 : wy0);
+        c->ax1 = imax(c->ax1, sq != 1.0f ? x2 + 1 : wx1); c->ay1 = imax(c->ay1, sq != 1.0f ? y2 + 1 : wy1);
+    }
     if (skey && (d->clear_stencil || ((d->sfail || d->zfail || d->zpass) && (~d->skeep & 0xFF)))) t->stencil_dirty = 1;
     t->drawn_frame = g_frame;
     t->fmt = (int)d->fb_fmt;
@@ -1454,6 +1685,24 @@ static void submitted(bool ok) {
     exit(1);
 }
 
+/* submits a frame's drawing; its time on the graphics chip is counted */
+static void submit_timed(SDL_GPUCommandBuffer *cmd) {
+    uint64_t at = SDL_GetTicksNS();
+    SDL_GPUFence *f = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    submitted(f != NULL);
+    if (!f) return;
+    SDL_LockMutex(g_fence_lock);
+    int room = g_fence_n < FENCES;
+    if (room) {
+        int i = (g_fence_head + g_fence_n++) % FENCES;
+        g_fences[i].f = f;
+        g_fences[i].at = at;
+        SDL_SignalCondition(g_fence_cv);
+    }
+    SDL_UnlockMutex(g_fence_lock);
+    if (!room) SDL_ReleaseGPUFence(g_dev, f);
+}
+
 static void submit(SDL_GPUCommandBuffer *cmd) { submitted(SDL_SubmitGPUCommandBuffer(cmd)); }
 
 /* A buffer the frame needs could not be created or mapped: the graphics card's memory is full (a high internal
@@ -1481,6 +1730,11 @@ static void upload_frame(SDL_GPUCommandBuffer *cmd) {
     g_voff = (uint32_t)((vbytes + 511) & ~511u);
     uint32_t total = g_voff + (uint32_t)g_upsize;
     if (!total) return;
+    if (total > g_tbuf_size && g_verts) {
+        /* pictures to upload do not fit behind the vertices: a bigger buffer */
+        g_vcap = 0;
+        verts_room((total - vbytes) / sizeof(GpuVertex) + 1);
+    }
     if (total > g_tbuf_size) {
         if (g_tbuf) SDL_ReleaseGPUTransferBuffer(g_dev, g_tbuf);
         g_tbuf_size = total + total / 2;
@@ -1495,14 +1749,15 @@ static void upload_frame(SDL_GPUCommandBuffer *cmd) {
         g_vbuf = SDL_CreateGPUBuffer(g_dev, &bi);
         if (!g_vbuf) gpu_out_of_memory("creating the vertex buffer");
     }
-    uint8_t *p = SDL_MapGPUTransferBuffer(g_dev, g_tbuf, true);
+    uint8_t *p = g_verts ? (uint8_t *)g_verts : SDL_MapGPUTransferBuffer(g_dev, g_tbuf, true);
     static long fail_at = -2;  /* RT_GPU_FAIL_AT=N: the map fails at frame N, to test this path */
     if (fail_at == -2) { const char *e = getenv("RT_GPU_FAIL_AT"); fail_at = e ? atol(e) : -1; }
     if (fail_at >= 0 && (long)g_frame == fail_at) p = NULL;
     if (!p) gpu_out_of_memory("mapping the upload buffer");
-    if (vbytes) memcpy(p, g_verts, vbytes);
     if (g_upsize) memcpy(p + g_voff, g_upbytes, g_upsize);
     SDL_UnmapGPUTransferBuffer(g_dev, g_tbuf);
+    g_verts = NULL;
+    g_vcap = 0;
     SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
     if (vbytes) {
         SDL_GPUTransferBufferLocation src = { g_tbuf, 0 };
@@ -1554,6 +1809,20 @@ static void run_other(SDL_GPUCommandBuffer *cmd, const Cmd *c) {
         SDL_BlitGPUTexture(cmd, &bi);
         return;
     }
+    if (c->kind == CMD_COPY && c->src_target >= 0) {
+        /* a snapshot, as a drawing: a phone's chip does copies apart from its drawing and idles between the two */
+        const Target *t = &g_targets[c->src_target];
+        SDL_GPUViewport vp = { (float)c->dx, (float)c->dy, (float)c->w, (float)c->h, 0.0f, 1.0f };
+        SDL_Rect sc = { c->dx, c->dy, c->w, c->h };
+        PostU u;
+        memset(&u, 0, sizeof(u));
+        u.src[0] = (float)c->sx; u.src[1] = (float)c->sy; u.src[2] = (float)(c->sx + c->w); u.src[3] = (float)(c->sy + c->h);
+        u.mode[0] = P_COPY;
+        g_area = sc;
+        post_pass(cmd, c->dst, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, SDL_GPU_SAMPLECOUNT_1, SDL_GPU_LOADOP_DONT_CARE, &vp, &sc, c->tex, t->w * t->s, t->h * t->s, &u, 0);
+        g_area.w = 0;
+        return;
+    }
     SDL_GPUCopyPass *cp = SDL_BeginGPUCopyPass(cmd);
     if (c->kind == CMD_COPY) {
         SDL_GPUTextureLocation s, d;
@@ -1601,10 +1870,69 @@ static void plan_resolves(void) {
     for (int i = 0; i < g_ntargets; i++) if (open[i] >= 0) g_cmds[open[i]].resolve = 1;
 }
 
+/* A copy of another target taken between two draws of a pass would cut the pass in two, and a phone's chip pays for each
+ * piece by loading and storing the whole target. Nothing in the pass can have changed what is copied (it draws into
+ * its own target only) and the copy is new in this frame (nothing before reads it), so it is made before the pass. */
+static void hoist_copies(void) {
+    size_t start = 0;
+    int cur = -1;
+    for (size_t i = 0; i < g_ncmds; i++) {
+        const Cmd *c = &g_cmds[i];
+        if (c->kind == CMD_DRAW) {
+            if (c->target != cur) { cur = c->target; start = i; }
+            continue;
+        }
+        if (c->kind == CMD_COPY && c->src_target >= 0 && cur >= 0 && c->src_target != cur && i > start) {
+            Cmd k = *c;
+            memmove(&g_cmds[start + 1], &g_cmds[start], (i - start) * sizeof(Cmd));
+            g_cmds[start++] = k;
+            continue;
+        }
+        cur = -1;
+    }
+}
+
+/* The part of the target that the pass starting at command `first` draws in, in whole blocks of the chip: the rest is
+ * neither loaded nor stored ("gow.render_area", see CMakeLists.txt; other backends take the whole target). */
+static SDL_Rect pass_area(size_t first, const Target *t, int depth) {
+    int s = t->s, tw = t->w * s, th = t->h * s, x0 = tw, y0 = th, x1 = 0, y1 = 0;
+    SDL_Rect all = { 0, 0, tw, th };
+    if ((depth && !t->ds_init) || t->ms) return all;
+    for (size_t i = first; i < g_ncmds; i++) {
+        const Cmd *c = &g_cmds[i];
+        if (c->kind != CMD_DRAW) break;
+        if (!drawable(c)) continue;
+        if (&g_targets[c->target] != t) break;
+        x0 = imin(x0, (imax(c->ax0, c->scissor.x) - 1) * s); x1 = imax(x1, (imin(c->ax1, c->scissor.x + c->scissor.w) + 1) * s);
+        y0 = imin(y0, (imax(c->ay0, c->scissor.y) - 1) * s); y1 = imax(y1, (imin(c->ay1, c->scissor.y + c->scissor.h) + 1) * s);
+    }
+    x0 = imax(x0, 0) & ~31; y0 = imax(y0, 0) & ~31;
+    x1 = imin((x1 + 31) & ~31, tw); y1 = imin((y1 + 31) & ~31, th);
+    if (x1 <= x0 || y1 <= y0) return (SDL_Rect) { 0, 0, imin(32, tw), imin(32, th) };
+    return (SDL_Rect) { x0, y0, x1 - x0, y1 - y0 };
+}
+
+/* whether the pass starting at command `first` tests or writes depth or stencil at all: effects do not, and then the
+ * chip need not load and store that buffer */
+static int needs_depth(size_t first, int target) {
+    for (size_t i = first; i < g_ncmds; i++) {
+        const Cmd *c = &g_cmds[i];
+        if (c->kind != CMD_DRAW) break;
+        if (!drawable(c)) continue;
+        if (c->target != target) break;
+        uint64_t key = g_pipes[c->pipe].key;
+        if (((key >> 16) & 7) != 1 || (key & (3ull << 19))) return 1;
+    }
+    return 0;
+}
+
 static void render_frame(SDL_GPUCommandBuffer *cmd) {
+    hoist_copies();
     plan_resolves();
     SDL_GPURenderPass *pass = NULL;
     int cur_t = -1, cur_pipe = -1, s = 1;
+    SDL_Rect area = { 0, 0, 0, 0 };
+    int depth = 1;
     for (size_t i = 0; i < g_ncmds; i++) {
         Cmd *c = &g_cmds[i];
         if (c->kind != CMD_DRAW) {
@@ -1633,6 +1961,8 @@ static void render_frame(SDL_GPUCommandBuffer *cmd) {
             }
             SDL_GPUDepthStencilTargetInfo di;
             memset(&di, 0, sizeof(di));
+            depth = needs_depth(i, c->target);
+            g_area = area = pass_area(i, t, depth);
             di.texture = t->ds;
             di.load_op = t->ds_init ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
             di.store_op = SDL_GPU_STOREOP_STORE;
@@ -1640,8 +1970,9 @@ static void render_frame(SDL_GPUCommandBuffer *cmd) {
             di.stencil_store_op = SDL_GPU_STOREOP_STORE;
             di.clear_depth = 0.0f;
             di.clear_stencil = 0;
-            t->ds_init = 1;
-            pass = SDL_BeginGPURenderPass(cmd, &ci, 1, &di);
+            if (depth) t->ds_init = 1;
+            pass = SDL_BeginGPURenderPass(cmd, &ci, 1, depth ? &di : NULL);
+            g_area.w = 0;
             SDL_GPUViewport vp = { 0, 0, (float)(t->w * s), (float)(t->h * s), 0.0f, 1.0f };
             SDL_SetGPUViewport(pass, &vp);
             SDL_GPUBufferBinding vbind = { g_vbuf, 0 };
@@ -1652,11 +1983,13 @@ static void render_frame(SDL_GPUCommandBuffer *cmd) {
             cur_pipe = -1;
             g_st.passes++;
         }
+        if (!depth) c->pipe = pipeline(g_pipes[c->pipe].key | KEY_NO_DEPTH);
         if (c->pipe != cur_pipe) { SDL_BindGPUGraphicsPipeline(pass, g_pipes[c->pipe].p); cur_pipe = c->pipe; }
         SDL_Rect sc = { c->scissor.x * s, c->scissor.y * s, c->scissor.w * s, c->scissor.h * s };
+        if (!SDL_GetRectIntersection(&sc, &area, &sc)) continue;
         SDL_SetGPUScissor(pass, &sc);
         SDL_SetGPUBlendConstants(pass, c->blend_const);
-        if (c->stencil) SDL_SetGPUStencilReference(pass, (Uint8)c->stencil_ref);
+        if (c->stencil && depth) SDL_SetGPUStencilReference(pass, (Uint8)c->stencil_ref);
         SDL_GPUTextureSamplerBinding tb = { c->tex ? c->tex : g_white, c->sampler };
         SDL_BindGPUFragmentSamplers(pass, 0, &tb, 1);
         SDL_PushGPUFragmentUniformData(cmd, 0, &c->fu, sizeof(c->fu));
@@ -1666,6 +1999,7 @@ static void render_frame(SDL_GPUCommandBuffer *cmd) {
 }
 
 static void reset_recorded(void) {
+    g_batch++;
     g_nverts = 0;
     g_ncmds = 0;
     g_nups = 0;
@@ -1774,6 +2108,11 @@ static void write_back(int ti, int x, int y, int w, int h) {
     }
 }
 
+int rt_gpu_is_target(uint32_t addr, uint32_t pitch, int x, int y, int w, int h, int bpp) {
+    int tx, ty;
+    return target_for_rect(addr, pitch, bpp, x, y, w, h, 0, &tx, &ty) >= 0;
+}
+
 void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32_t dst, uint32_t dpitch, int dx, int dy,
                            int w, int h, int bpp, int readback) {
     g_xfer_gpu = 0;
@@ -1784,7 +2123,7 @@ void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32
     int d = target_for_rect(dst, dpitch, bpp, dx, dy, w, h, 0, &dtx, &dty);
     if (d >= 0) {
         /* through a snapshot: source and destination may overlap */
-        SDL_GPUTexture *snap = snapshot(s, stx, sty, w, h);
+        SDL_GPUTexture *snap = snapshot(s, stx, sty, w, h, NULL);
         if (!snap) return;
         Target *dt = &g_targets[d];
         int ss = g_targets[s].s, ds = dt->s, cw = imin(w, dt->w - dtx), ch = imin(h, dt->h - dty);
@@ -2052,6 +2391,7 @@ static void draw_to_window(SDL_GPUCommandBuffer *cmd, int t, int x, int y) {
     int ok = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, g_win, &sc, &sw, &sh);
     uint64_t dt = SDL_GetTicksNS() - t0;
     g_st.acquire_ns += dt;
+    atomic_fetch_add(&rt_live.acquire_us, dt / 1000);
     if (dt > g_st.acquire_max) g_st.acquire_max = dt;
     if (dt > 4000000) g_st.acquire_slow++;
     if (!ok || !sc) return;
@@ -2071,9 +2411,10 @@ static void draw_to_window(SDL_GPUCommandBuffer *cmd, int t, int x, int y) {
     float pw = r[2] - r[0], ph = r[3] - r[1];
     PostU u;
     /* letterbox the 480x272 picture into the window (stretched to --aspect) */
-    float lw = DISP_W / rt_gpu_aspect_squeeze();
+    float lw = DISP_W / window_squeeze();
     float f = (float)sw / lw < (float)sh / DISP_H ? (float)sw / lw : (float)sh / DISP_H;
     float dw = floorf(lw * f), dh = floorf(DISP_H * f);
+    if (rt_gpu_opt.stretch) { dw = (float)sw; dh = (float)sh; }
     SDL_GPUViewport vp = { floorf((sw - dw) / 2), floorf((sh - dh) / 2), dw, dh, 0.0f, 1.0f };
     memset(&u, 0, sizeof(u));
     memcpy(u.src, r, sizeof(r));
@@ -2152,9 +2493,14 @@ void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
     if (!cmd) return;
     upload_frame(cmd);
     render_frame(cmd);
-    if (g_win) draw_to_window(cmd, t, x, y);
     static int sync = -1;
     if (sync < 0) sync = getenv("RT_GPU_SYNC") != NULL;
+    if (g_win && g_fence_thread && !sync) {
+        /* the drawing starts at once instead of after the wait for the window's next picture */
+        submit_timed(cmd);
+        cmd = SDL_AcquireGPUCommandBuffer(g_dev);
+    }
+    if (cmd && g_win) draw_to_window(cmd, t, x, y);
     if (sync) {
         /* RT_GPU_SYNC: wait for each frame, measuring how long the GPU takes after submission */
         uint64_t t0 = SDL_GetTicksNS();
@@ -2163,7 +2509,7 @@ void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
         g_st.gpu_wait_ns += dt;
         rt_perf_us[RT_PERF_GPU] += dt / 1000;  /* --perf-csv gpu_ms (in the next frame's row) */
         if (dt > g_st.gpu_wait_max) g_st.gpu_wait_max = dt;
-    } else {
+    } else if (cmd) {
         submit(cmd);
     }
     reset_recorded();
@@ -2257,6 +2603,7 @@ void rt_gpu_report(void) {
 
 void rt_gpu_shutdown(void) {
     if (!g_dev) return;
+    fences_stop();
     SDL_WaitForGPUIdle(g_dev);
     for (size_t i = 0; i < TEX_SLOTS; i++) if (g_tex[i].key && !g_tex[i].replaced) SDL_ReleaseGPUTexture(g_dev, g_tex[i].tex);
     for (size_t i = 0; g_pack && i < PACK_SLOTS; i++) if (g_pack[i].tex) SDL_ReleaseGPUTexture(g_dev, g_pack[i].tex);
@@ -2286,6 +2633,9 @@ void rt_gpu_shutdown(void) {
     if (g_tbuf) SDL_ReleaseGPUTransferBuffer(g_dev, g_tbuf);
     SDL_ReleaseGPUShader(g_dev, g_vs);
     SDL_ReleaseGPUShader(g_dev, g_fs);
+    if (g_fs_solid) SDL_ReleaseGPUShader(g_dev, g_fs_solid);
+    g_fs_solid = NULL;
+    for (int i = 1; i < 4; i++) { if (g_fs_fast[i]) SDL_ReleaseGPUShader(g_dev, g_fs_fast[i]); g_fs_fast[i] = NULL; }
     SDL_ReleaseGPUShader(g_dev, g_post_vs);
     SDL_ReleaseGPUShader(g_dev, g_post_fs);
     if (g_win) SDL_ReleaseWindowFromGPUDevice(g_dev, g_win);
@@ -2297,6 +2647,7 @@ void rt_gpu_shutdown(void) {
 int rt_gpu_init(void *window, const char *driver) { (void)window; (void)driver; fprintf(stderr, "[gpu] built without SDL3\n"); return 0; }
 int rt_gpu_active(void) { return 0; }
 int rt_gpu_scale(void) { return 1; }
+void rt_gpu_set_scale(int s) { (void)s; }
 int rt_gpu_capture_full(void) { return 0; }
 float rt_gpu_aspect_squeeze(void) { return 1.0f; }
 int rt_gpu_shown_fb(uint32_t addr) { (void)addr; return 0; }
@@ -2305,6 +2656,10 @@ int rt_gpu_texture_resident(uint64_t key) { (void)key; return 1; }
 void rt_gpu_texture_upload(uint64_t key, int w, int h, int levels, const uint32_t *rgba) { (void)key; (void)w; (void)h; (void)levels; (void)rgba; }
 int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) { (void)addr; (void)pitch; (void)bpp; return 0; }
 void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) { (void)d; (void)v; (void)n; }
+int rt_gpu_is_target(uint32_t addr, uint32_t pitch, int x, int y, int w, int h, int bpp) {
+    (void)addr; (void)pitch; (void)x; (void)y; (void)w; (void)h; (void)bpp;
+    return 0;
+}
 void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32_t dst, uint32_t dpitch, int dx, int dy,
                            int w, int h, int bpp, int readback) {
     (void)src; (void)spitch; (void)sx; (void)sy; (void)dst; (void)dpitch; (void)dx; (void)dy; (void)w; (void)h; (void)bpp; (void)readback;

@@ -34,6 +34,8 @@
 #include "rt_gpu.h"
 #include "rt_host.h"
 #include "rt_kernel.h"
+#include "rt_live.h"
+#include "rt_fiber.h"
 
 #define DISP_W 480
 #define DISP_H 272
@@ -462,12 +464,22 @@ static void update_cursor(void) {
     if (hide) SDL_HideCursor(); else SDL_ShowCursor();
 }
 
-void rt_host_rumble(float strength, int ms) {
+static struct { float strength; int ms; } g_rumble;
+static void rumble_now(void *arg) {
+    (void)arg;
+    float strength = g_rumble.strength;
+    int ms = g_rumble.ms;
     Uint16 lo = (Uint16)(strength * 0xFFFF), hi = (Uint16)(strength * 0xC000);
     for (int i = 0; i < 8; i++) if (g_pads[i]) SDL_RumbleGamepad(g_pads[i], lo, hi, (Uint32)ms);
 }
+void rt_host_rumble(float strength, int ms) {
+    g_rumble.strength = strength;
+    g_rumble.ms = ms;
+    rt_fiber_call_main(rumble_now, NULL);
+}
 
 static void open_pad(SDL_JoystickID id) {
+    for (int i = 0; i < 8; i++) if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) return;
     for (int i = 0; i < 8; i++)
         if (!g_pads[i]) {
             g_pads[i] = SDL_OpenGamepad(id);
@@ -476,9 +488,38 @@ static void open_pad(SDL_JoystickID id) {
         }
 }
 
+/* A controller SDL has no mapping for (cheap ones whose buttons only have numbers) is not a gamepad to it and would be
+ * ignored: it gets the usual layout of such controllers, and SDL then reports it as a gamepad. */
+static void adopt_joystick(SDL_JoystickID id) {
+    if (SDL_IsGamepad(id)) return;
+    char guid[33], map[640];
+    int first = 0;
+#ifdef __ANDROID__
+    first = 20;  /* BUTTON_1 to BUTTON_16 there */
+#endif
+    SDL_Joystick *j = SDL_OpenJoystick(id);
+    if (!j) return;
+    int axes = SDL_GetNumJoystickAxes(j), hats = SDL_GetNumJoystickHats(j);
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof(guid));
+    if (axes >= 2) {
+        int n = SDL_snprintf(map, sizeof(map), "%s,Generic controller,x:b%d,a:b%d,b:b%d,y:b%d,leftshoulder:b%d,rightshoulder:b%d,lefttrigger:b%d,righttrigger:b%d,"
+                             "back:b%d,start:b%d,leftstick:b%d,rightstick:b%d,leftx:a0,lefty:a1,", guid, first, first + 1, first + 2, first + 3, first + 4,
+                             first + 5, first + 6, first + 7, first + 8, first + 9, first + 10, first + 11);
+        if (axes >= 4) n += SDL_snprintf(map + n, sizeof(map) - (size_t)n, "rightx:a2,righty:a3,");
+        if (hats) SDL_snprintf(map + n, sizeof(map) - (size_t)n, "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,");
+        printf("[host] controller without a mapping: %s, usual layout\n", SDL_GetJoystickName(j));
+        if (SDL_AddGamepadMapping(map) < 0) printf("[host] mapping refused: %s\n", SDL_GetError());
+    }
+    SDL_CloseJoystick(j);
+}
+
 static void close_pad(SDL_JoystickID id) {
     for (int i = 0; i < 8; i++)
-        if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) { SDL_CloseGamepad(g_pads[i]); g_pads[i] = NULL; }
+        if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) {
+            printf("[host] gamepad disconnected: %s\n", SDL_GetGamepadName(g_pads[i]));
+            SDL_CloseGamepad(g_pads[i]);
+            g_pads[i] = NULL;
+        }
 }
 
 static void screenshot(void) {
@@ -639,11 +680,17 @@ static void pump(void) {
             if (pb & (PSP_START | PSP_CROSS)) movie_skip_press(pb);
             break;
         }
+        case SDL_EVENT_JOYSTICK_ADDED: adopt_joystick(e.jdevice.which); break;
         case SDL_EVENT_GAMEPAD_ADDED: open_pad(e.gdevice.which); break;
         case SDL_EVENT_GAMEPAD_REMOVED: close_pad(e.gdevice.which); break;
         default: break;
         }
     }
+    /* the controls on the screen skip a movie as a gamepad does */
+    static uint32_t touched;
+    uint32_t touch = atomic_load(&rt_live.touch_buttons), fresh = touch & ~touched;
+    touched = touch;
+    if (fresh & (PSP_START | PSP_CROSS)) movie_skip_press(fresh);
     /* gamepad: hold Back + Start for 2 s to quit */
     int held = 0;
     for (int i = 0; i < 8; i++)
@@ -666,6 +713,102 @@ static void software_instead(void) {
     rt_ge_set_renderer(1, 0);
 }
 
+/* --- pictures per second, automatic ------------------------------------------------------
+ * Both games step by the time that went by, so they keep their speed at any rate. --fps auto (and the menu of the
+ * Android app) looks for the highest rate this device holds at the chosen resolution: what a picture costs the game's
+ * thread and the graphics chip, whichever is more, has to fit with some room. Going down is quick, going up careful:
+ * a chip with less to do lowers its clock, so its time per picture grows and says little about what it could do; the
+ * next rate up is tried, and tried less and less often when it did not hold. */
+static const int k_rates[] = { 30, 45, 60, 90, 120 };
+static int g_auto, g_rate_top = 2, g_rate_at = 2;  /* indices into k_rates */
+static uint64_t g_sleep_us;                        /* asleep in rt_host_idle, in all */
+
+static void set_rate(int hz) {
+    rt_display_set_hz(hz);
+    atomic_store(&rt_live.rate, hz);
+}
+
+static void rate_start(float refresh) {
+    if (refresh < 30) refresh = 60;
+    g_rate_top = 0;
+    for (int i = 0; i < (int)(sizeof(k_rates) / sizeof(k_rates[0])); i++) if (k_rates[i] <= refresh + 1.0f) g_rate_top = i;
+    if (rt_gpu_opt.fps < 0) {
+        g_auto = 1;
+        g_rate_at = g_rate_top < 2 ? g_rate_top : 2;
+        set_rate(k_rates[g_rate_at]);
+        printf("[host] automatic frame rate: 30 to %d on a %.0f Hz display\n", k_rates[g_rate_top], refresh);
+    } else {
+        atomic_store(&rt_live.rate, (int)(rt_display_hz() + 0.5));
+    }
+}
+
+/* once per picture, on the game's thread */
+static void live_frame(void) {
+    static uint64_t last, sleep0, acq0, t0, gpu0, behind0, work_sum, tried_at, retry_us = 5000000;
+    static int n, calm, bad;
+    uint64_t now = now_us(), acq = atomic_load(&rt_live.acquire_us);
+    int want = atomic_exchange(&rt_live.want_scale, 0);
+    if (want) {
+        rt_gpu_set_scale(want);
+        atomic_store(&rt_live.scale, rt_gpu_scale());
+        t0 = 0; retry_us = 5000000;
+    }
+    want = atomic_exchange(&rt_live.want_screen, 0);
+    if (want) {
+        int w = 0, h = 0;
+        rt_gpu_opt.aspect = want == 2 && g_win && SDL_GetWindowSizeInPixels(g_win, &w, &h) && h > 0 ? (float)w / (float)h : 0.0f;
+        rt_gpu_opt.stretch = want == 3;
+    }
+    want = atomic_exchange(&rt_live.want_rate, 0);
+    if (want) {
+        g_auto = want < 0;
+        if (g_auto) { g_rate_at = g_rate_top < 2 ? g_rate_top : 2; want = k_rates[g_rate_at]; }
+        set_rate(want);
+        printf("[host] frame rate: %d%s\n", want, g_auto ? " (automatic)" : "");
+        t0 = 0; retry_us = 5000000;
+    }
+    atomic_fetch_add(&rt_live.frames, 1);
+    uint64_t took = last ? now - last : 0, slept = g_sleep_us - sleep0, idle = slept + (acq - acq0);
+    last = now; sleep0 = g_sleep_us; acq0 = acq;
+    if (!took || took > 500000) { t0 = 0; return; }  /* loading, or back from the background: says nothing */
+    uint64_t work = took > idle ? took - idle : 0;
+    atomic_fetch_add(&rt_live.work_us, work);
+    if ((int)took > atomic_load(&rt_live.worst_us)) atomic_store(&rt_live.worst_us, (int)took);
+    /* a picture lost: late, and because of too much to do (not a movie at 30 or a pause the game makes) */
+    uint64_t due = 1000000u / (unsigned)atomic_load(&rt_live.rate);
+    if (took > due + due / 4 && took - (slept < took ? slept : took) > due + due / 10) atomic_fetch_add(&rt_live.behind_us, took - due);
+    if (!g_auto) return;
+    if (!t0) { t0 = now; n = calm = bad = 0; work_sum = 0; gpu0 = atomic_load(&rt_live.gpu_us); behind0 = atomic_load(&rt_live.behind_us); return; }
+    n++;
+    work_sum += work;
+    if (now - t0 < 500000 || n < 8) return;
+    double cpu = work_sum / 1000.0 / n, gpu = (atomic_load(&rt_live.gpu_us) - gpu0) / 1000.0 / n, cost = cpu > gpu ? cpu : gpu;
+    double period = 1000.0 / k_rates[g_rate_at], behind = (double)(atomic_load(&rt_live.behind_us) - behind0) / (double)(now - t0);
+    t0 = now; n = 0; work_sum = 0; gpu0 = atomic_load(&rt_live.gpu_us); behind0 = atomic_load(&rt_live.behind_us);
+    if (cost > period * 0.97 || behind > 0.03) {
+        calm = 0;
+        if (++bad < 2 && cost < period * 1.3) return;
+        bad = 0;
+        if (g_rate_at == 0) return;
+        int to = g_rate_at - 1;
+        while (to > 0 && cost > 1000.0 / k_rates[to] * 0.95) to--;
+        retry_us = tried_at && now - tried_at < 8000000 ? (retry_us * 2 > 60000000 ? 60000000 : retry_us * 2) : 5000000;
+        tried_at = now;
+        g_rate_at = to;
+        set_rate(k_rates[to]);
+        return;
+    }
+    bad = 0;
+    if (g_rate_at >= g_rate_top) return;
+    double next = 1000.0 / k_rates[g_rate_at + 1];
+    calm = cpu < next * 0.85 && gpu < next * 1.1 ? calm + 1 : 0;
+    if (calm >= 4 && now - tried_at > retry_us) {
+        calm = 0;
+        tried_at = now;
+        set_rate(k_rates[++g_rate_at]);
+    }
+}
+
 int rt_host_init(const HostOptions *o) {
     g_o = *o;
     if (g_o.input && !load_script(g_o.input)) return 0;
@@ -682,7 +825,18 @@ int rt_host_init(const HostOptions *o) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { fprintf(stderr, "[host] SDL_Init: %s\n", SDL_GetError()); return 0; }
     int scale = g_o.scale > 0 ? g_o.scale : 2;
     int win_w = g_o.gpu && rt_gpu_opt.aspect > 0 ? (int)(DISP_H * scale * rt_gpu_opt.aspect + 0.5f) : DISP_W * scale;  /* --aspect */
-    g_win = SDL_CreateWindow("God of War (PSP native port)", win_w, DISP_H * scale, SDL_WINDOW_RESIZABLE);
+    SDL_WindowFlags wf = SDL_WINDOW_RESIZABLE;
+#ifdef __ANDROID__
+    /* one surface serves one of the two: SDL would give the window OpenGL ES, and Vulkan refuse it then */
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
+    wf |= SDL_WINDOW_FULLSCREEN;
+    if (g_o.gpu) {
+        g_win = SDL_CreateWindow("God of War", win_w, DISP_H * scale, wf | SDL_WINDOW_VULKAN);
+        if (!g_win) { fprintf(stderr, "[host] no Vulkan window: %s\n", SDL_GetError()); software_instead(); }
+    }
+    if (!g_win)
+#endif
+    g_win = SDL_CreateWindow("God of War (PSP native port)", win_w, DISP_H * scale, wf);
     if (!g_win) { fprintf(stderr, "[host] SDL_CreateWindow: %s\n", SDL_GetError()); return 0; }
     /* V-Sync shows at most one frame per refresh: a --fps above the display's refresh only made the virtual time
      * fall behind and skip, and on a PC a little slower than a refresh V-Sync then waited for two (issue #35:
@@ -703,8 +857,18 @@ int rt_host_init(const HostOptions *o) {
     if (g_o.gpu) {
         /* the hardware renderer presents to the window itself */
         rt_gpu_opt.nearest = g_o.nearest;
-        if (!rt_gpu_init(g_win, g_o.gpu_driver)) software_instead();
+        if (!rt_gpu_init(g_win, g_o.gpu_driver)) {
+            software_instead();
+#ifdef __ANDROID__
+            SDL_DestroyWindow(g_win);  /* a Vulkan window cannot take OpenGL ES */
+            g_win = SDL_CreateWindow("God of War", win_w, DISP_H * scale, wf);
+            if (!g_win) { fprintf(stderr, "[host] SDL_CreateWindow: %s\n", SDL_GetError()); return 0; }
+#endif
+        }
     }
+    atomic_store(&rt_live.renderer, g_o.gpu ? 1 : 2);
+    atomic_store(&rt_live.scale, rt_gpu_scale());
+    rate_start(dm ? dm->refresh_rate : 60.0f);
     if (g_o.gpu) {
         if (g_o.fullscreen) { g_fullscreen = 1; SDL_SetWindowFullscreen(g_win, true); }
         printf("[host] window %dx%d (SDL GPU renderer); keys: arrows, Z/X/A/S, Q/W, Space/Enter = start, V = select, "
@@ -747,13 +911,28 @@ void rt_host_shutdown(void) {
 }
 
 /* PSP framebuffer -> texture. 8888 is uploaded directly (red in the low byte = XBGR8888). */
+static struct { uint64_t frame; uint32_t addr, stride, format; int closed; } g_show;
+static int present_now(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t format);
+static void present_main(void *arg) {
+    (void)arg;
+    g_show.closed = present_now(g_show.frame, g_show.addr, g_show.stride, g_show.format);
+}
 int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t format) {
+    g_show.frame = frame; g_show.addr = addr; g_show.stride = stride; g_show.format = format;
+    rt_fiber_call_main(present_main, NULL);  /* the graphics driver and SDL's events may reach Java on Android */
+    return g_show.closed;
+}
+
+static int present_now(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t format) {
     g_last_frame = frame;
     if (rt_gpu_active()) {
         uint64_t t0 = rt_frames_host_us();
         rt_gpu_present(addr, stride, format);
         rt_perf_us[RT_PERF_PRESENT] += rt_frames_host_us() - t0;
     }
+    char level[64];
+    rt_gpu_opt.menu = rt_debug_level(level, sizeof(level));
+    if (strcmp(level, rt_live.level)) memcpy(rt_live.level, level, sizeof(level));
     if (!g_win) return 0;
     if (addr && stride) { g_shot_addr = addr; g_shot_stride = stride; g_shot_format = format; }
     if (!g_ren) {
@@ -782,6 +961,10 @@ int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t for
         SDL_RenderPresent(g_ren);
         pump();
     }
+    live_frame();
+#ifdef __ANDROID__
+    return g_quit;  /* no title to write */
+#endif
     uint64_t t = now_us();
     if (t - g_title_t >= 1000000) {
         char title[160];
@@ -826,12 +1009,14 @@ int rt_host_idle(uint64_t now_virt, uint64_t next_virt) {
     int64_t ahead = (int64_t)(g_wall0 + (next_virt - g_virt0)) - (int64_t)wall;
     if (ahead > 0) {
         /* keep the window responsive during long waits */
+        uint64_t asleep = now_us();
         while (ahead > 0 && !g_quit) {
             uint64_t slice = ahead > 8000 ? 8000 : (uint64_t)ahead;
             SDL_DelayPrecise(slice * 1000);
             pump();
             ahead = (int64_t)(g_wall0 + (next_virt - g_virt0)) - (int64_t)now_us();
         }
+        g_sleep_us += now_us() - asleep;
     } else if ((rt_display_hz() > 61 || !g_o.slow_down) && next_virt > now_virt && -ahead >= SKIP_MIN_US && -ahead <= SKIP_MAX_US) {
         /* never skip past the sound a channel still has queued: its next block would start late and
          * leave a dropout (heard as choppy sound over the music); what can't be skipped now is
@@ -951,6 +1136,12 @@ static int live_input(uint32_t *out_b, int *lx, int *ly, uint64_t now_virt_us) {
             }
         }
     }
+    uint32_t tb = atomic_load(&rt_live.touch_buttons);
+    int tx = atomic_load(&rt_live.touch_lx), ty = atomic_load(&rt_live.touch_ly);
+    int trx = atomic_load(&rt_live.touch_rx), try_ = atomic_load(&rt_live.touch_ry);
+    b |= tb;
+    if (!g_o.no_stick_evade && trx * trx + try_ * try_ > 500 * 500) { b |= PSP_LTRIGGER | PSP_RTRIGGER; tx = trx; ty = try_; }
+    if (tx || ty) { ax = 128 + tx * 127 / 1000; ay = 128 + ty * 127 / 1000; }
     g_eat &= b;  /* a released button is the game's again */
     b &= ~g_eat;
     *out_b = b;

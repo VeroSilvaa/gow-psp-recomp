@@ -241,6 +241,21 @@ static void log_levels(void) {
     }
 }
 
+/* the name of the level the game is in, "" unknown; returns 1 in the title and its menus ("start_screen...",
+ * "splash_screens"), unless Kratos is there: Ghost of Sparta can keep the title loaded beside a level */
+int rt_debug_level(char *name, size_t size) {
+    const Game *w = game_info();
+    name[0] = 0;
+    uint32_t mgr = w && w->mgr_ptr ? rt_r32(w->mgr_ptr) : 0;
+    if (!mgr || !ram_ptr(mgr)) return 0;
+    uint32_t cur = rt_r32(mgr + 0x40), game = rt_r32(w->game_ptr);
+    if (cur && ram_ptr(cur)) guest_str(cur + 0xB4, name, size);
+    if (strncmp(name, "start_screen", 12) && strncmp(name, "splash", 6)) return 0;
+    if (!game || !ram_ptr(game) || !rt_r32(game + w->game_hero)) return 1;
+    guest_str(game + w->game_level, name, size);
+    return 0;
+}
+
 static uint32_t guest_name(const char *s) {
     size_t len = strlen(s) + 1;
     uint32_t a = k_alloc((uint32_t)len, 1, 16);

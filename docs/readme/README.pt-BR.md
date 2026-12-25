@@ -14,6 +14,12 @@ Jogue **God of War: Chains of Olympus** e **God of War: Ghost of Sparta** de for
 
 ![Launcher](../images/launcher-main.png)
 
+## Android
+
+Este fork acrescenta um **port nativo para Android** (arm64, Vulkan): controles na tela, detecção de controle, tela cheia, resolução de 1x a
+4x e de 30 a 120 fps. O APK é gerado no seu PC, com um comando, a partir da sua própria ISO, e depois lê essa ISO direto no celular. Nenhum
+APK nem conteúdo dos jogos é distribuído aqui. Como gerar: [android/LEIA.md](../../android/LEIA.md).
+
 ## Requisitos
 
 - Windows 10 ou 11 de 64 bits.

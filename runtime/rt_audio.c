@@ -20,6 +20,8 @@
 
 #include "rt_audio.h"
 #include "rt_kernel.h"
+#include "rt_live.h"
+#include "rt_fiber.h"
 
 #define RING (1u << 18)            /* mix ring, in stereo frames (~5.9 s) */
 #define NCH 9                      /* 8 sceAudio channels + Output2 */
@@ -85,7 +87,11 @@ static void wav_header(FILE *f, uint32_t frames) {
 
 #ifdef GOW_HAVE_SDL
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#define TARGET_FRAMES 3969u        /* 90 ms: a phone's slow picture (40 ms and more) must not empty it */
+#else
 #define TARGET_FRAMES 2205u        /* 50 ms of device queue */
+#endif
 #define LOW_FRAMES 441u            /* below 10 ms the device is about to run dry: refill */
 static SDL_AudioStream *g_stream;
 static double g_level = TARGET_FRAMES, g_ratio = 1.0;
@@ -118,6 +124,9 @@ void rt_audio_host_sync(void) {
     if (!g_stream) return;
     int bytes = SDL_GetAudioStreamQueued(g_stream);
     uint32_t queued = bytes > 0 ? (uint32_t)bytes / 4 : 0;
+    int ms = (int)(queued * 1000 / 44100);
+    atomic_store(&rt_live.sound_ms, ms);
+    if (ms < atomic_load(&rt_live.sound_least_ms)) atomic_store(&rt_live.sound_least_ms, ms);
     if (queued < LOW_FRAMES) {
         /* the host fell behind and the device ran (nearly) dry: rebuild the latency cushion,
          * otherwise every later block would arrive just in time and crackle */
@@ -125,6 +134,7 @@ void rt_audio_host_sync(void) {
         if (g_primed && g_nonzero) {  /* running dry before the first sound is inaudible */
             if (g_underruns < 8) g_underrun_at[g_underruns] = (double)g_flushed / 44100;
             g_underruns++;
+            atomic_fetch_add(&rt_live.dry, 1);
         }
         g_primed = 1;
         g_level = TARGET_FRAMES;
@@ -141,11 +151,11 @@ void rt_audio_host_sync(void) {
     }
 }
 
-void rt_audio_pause(int on) {
-    if (!g_stream) return;
+static void pause_device(void *on) {
     if (on) SDL_PauseAudioStreamDevice(g_stream);
     else SDL_ResumeAudioStreamDevice(g_stream);
 }
+void rt_audio_pause(int on) { if (g_stream) rt_fiber_call_main(pause_device, on ? g_stream : NULL); }
 
 static void sdl_close(void) {
     if (!g_stream) return;

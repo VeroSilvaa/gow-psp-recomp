@@ -11,5 +11,7 @@ RtFiber *rt_fiber_init_main(void);
  * `proc` must never return: it has to switch away for good instead. */
 RtFiber *rt_fiber_create(size_t stack_size, RtFiberProc proc, void *arg);
 void rt_fiber_switch(RtFiber *from, RtFiber *to);
+/* Runs fn(arg) on the thread's own stack, for calls that may reach Java on Android (elsewhere a plain call). */
+void rt_fiber_call_main(void (*fn)(void *), void *arg);
 /* Free a fiber that is not currently running. */
 void rt_fiber_delete(RtFiber *f);

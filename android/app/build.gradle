@@ -1,0 +1,51 @@
+plugins { id 'com.android.application' }
+
+// As bibliotecas do jogo sao feitas antes por ../android-cmake.sh; aqui elas so entram no pacote (tarefa "nativo").
+def root = rootProject.projectDir.parentFile
+def abis = (project.findProperty('abi') ?: 'x86_64').toString().split(',')   // x86_64: emulador; arm64-v8a: celular
+def games = (project.findProperty('jogos') ?: 'coo,gos').toString().split(',')
+def ids = [coo: 'UCUS98653', gos: 'UCUS98737']
+def sdl = new File(root, 'build/deps').listFiles()?.find { it.name.startsWith('SDL3-') }
+def packed = layout.buildDirectory.dir('jogo').get().asFile
+
+android {
+    namespace 'com.gowpsp.android'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+    defaultConfig {
+        // outro nome que o do APK antigo (com.gowpsp.android): a chave dele se perdeu, e assim os dois convivem e nenhum save se perde
+        applicationId 'com.gowpsp.port'
+        minSdk 26
+        targetSdk 35
+        versionCode((System.currentTimeMillis() / 60000L) as int)
+        versionName '1.0.0'
+        buildConfigField 'String', 'UPDATE_REPO', '"VeroSilvaa/gow-psp-recomp"'   // onde "Procurar atualizacao" olha
+        ndk { abiFilters(*abis) }
+    }
+    buildFeatures { buildConfig true }
+    sourceSets.main {
+        java.srcDirs = ['src/main/java', new File(sdl, 'android-project/app/src/main/java')]
+        jniLibs.srcDirs = [new File(packed, 'lib')]
+        assets.srcDirs = [new File(packed, 'assets')]
+    }
+    packagingOptions { jniLibs { useLegacyPackaging true } }
+    buildTypes { release { minifyEnabled false; signingConfig signingConfigs.debug } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+    lint { abortOnError false; checkReleaseBuilds false }
+}
+
+tasks.register('nativo') {
+    doLast {
+        delete packed
+        abis.each { abi ->
+            games.each { game ->
+                def out = new File(root, "build/android_${game}_${abi}")
+                def lib = new File(out, "libmain_${game}.so")
+                if (!lib.exists()) throw new GradleException("Falta ${lib}. Rode: ./android-cmake.sh ${game} ${abi}")
+                copy { from lib; from(fileTree(out) { include '**/libSDL3.so' }.files); into new File(packed, "lib/${abi}") }
+            }
+        }
+        games.each { game -> copy { from new File(root, "build/gen/${ids[game]}_full/image.bin"); into new File(packed, "assets/games/${ids[game]}") } }
+    }
+}
+preBuild.dependsOn 'nativo'

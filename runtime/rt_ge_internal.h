@@ -71,6 +71,7 @@ extern GeStats ge_stats;
 /* set when a command since the last PRIM may have changed state that ge_draw_prim derives
  * once per draw (transform, lighting and raster setup); otherwise that setup is reused */
 extern int ge_setup_dirty;
+extern uint32_t ge_matrix_version;  /* counts writes to the bone and texture matrices, which do not mark it dirty */
 
 uint32_t ge_rel(uint32_t data);
 

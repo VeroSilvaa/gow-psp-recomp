@@ -24,6 +24,16 @@ installation. Then follow the [quick start](#quick-start).
 
 ![The launcher](docs/images/launcher-main.png)
 
+## Android
+
+This fork adds a native **Android port** (arm64, Vulkan): touch controls, controllers, widescreen, 1x to 4x resolution and 30 to 120 fps.
+The APK is built on your PC from your own disc image, with one command, and then reads that image directly on the phone. No APK and no
+game content are distributed here. How to build it, and measurements: [android/LEIA.md](android/LEIA.md) (Portuguese).
+
+    ./gerar-apk.sh "Chains of Olympus.iso" "Ghost of Sparta.iso"
+
+Based on [DrummingBird1/gow-psp-recomp](https://github.com/DrummingBird1/gow-psp-recomp), the PC port; everything below is about it.
+
 ## Requirements
 
 - Windows 10 or 11, 64-bit (Linux / Steam Deck are planned).

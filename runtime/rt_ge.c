@@ -11,6 +11,7 @@ Ge ge;
 GeStats ge_stats;
 int rt_ge_skip_draw;
 int ge_setup_dirty = 1;
+uint32_t ge_matrix_version;
 
 /* Commands that never change what ge_draw_prim derives per draw: control flow, addresses, and
  * state the renderer reads per vertex or per use (bones, morph weights, texgen matrix,
@@ -120,9 +121,9 @@ static void run_list(uint32_t list, uint32_t stall) {
         case GE_CMD_PROJMATRIXNUMBER: ge.proj_n = data & 0xF; break;
         case GE_CMD_PROJMATRIXDATA: if (ge.proj_n < 16) ge.proj[ge.proj_n++] = ge_float(op); break;
         case GE_CMD_TGENMATRIXNUMBER: ge.tgen_n = data & 0xF; break;
-        case GE_CMD_TGENMATRIXDATA: if (ge.tgen_n < 12) ge.tgen[ge.tgen_n++] = ge_float(op); break;
+        case GE_CMD_TGENMATRIXDATA: ge_matrix_version++; if (ge.tgen_n < 12) ge.tgen[ge.tgen_n++] = ge_float(op); break;
         case GE_CMD_BONEMATRIXNUMBER: ge.bone_n = data & 0x7F; break;
-        case GE_CMD_BONEMATRIXDATA: if (ge.bone_n < 96) ge.bone[ge.bone_n++] = ge_float(op); break;
+        case GE_CMD_BONEMATRIXDATA: ge_matrix_version++; if (ge.bone_n < 96) ge.bone[ge.bone_n++] = ge_float(op); break;
         default:
             if (cmd >= GE_CMD_MORPHWEIGHT0 && cmd <= GE_CMD_MORPHWEIGHT0 + 7) ge.morph[cmd - GE_CMD_MORPHWEIGHT0] = ge_float(op);
             break;
