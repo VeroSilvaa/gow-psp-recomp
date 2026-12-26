@@ -114,7 +114,7 @@ public class GameActivity extends SDLActivity implements Controllers.Listener {
         SharedPreferences p = Games.prefs(this);
         touch = new TouchControlsView(this, p.getInt("touchOpacity", 55) / 100f, 0.75f + p.getInt("touchSize", 50) / 200f);
         mLayout.addView(touch, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        if (BuildConfig.DEBUG) touch.quick = new QuickSave(this, game())::show;
+        touch.quick = new QuickSave(this, game())::show;
         perf = new TextView(this);
         perf.setTypeface(Typeface.MONOSPACE);
         perf.setTextSize(8);

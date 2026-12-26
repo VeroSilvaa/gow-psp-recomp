@@ -76,10 +76,8 @@ final class TouchControlsView extends View {
     TouchControlsView(Context context, float f, float f2) {
         super(context);
         this.btns = new Btn[]{new Btn(TRIANGLE, "△", -10497099, true), new Btn(CIRCLE, "○", -1546389, true), new Btn(CROSS, "✕", -8410904, true), new Btn(SQUARE, "□", -2061360, true), new Btn(LT, "L", -1, false), new Btn(RT, "R", -1, false), new Btn(1, "SELECT", -1, false), new Btn(START, "START", -1, false)};
-        if (BuildConfig.DEBUG) {
-            this.btns = Arrays.copyOf(this.btns, this.btns.length + 1);
-            this.btns[this.btns.length - 1] = new Btn(QUICK, "SAVE", -1517136, false);
-        }
+        this.btns = Arrays.copyOf(this.btns, this.btns.length + 1);
+        this.btns[this.btns.length - 1] = new Btn(QUICK, "SAVE", -1517136, false);
         this.fill = new Paint(1);
         Paint paint = new Paint(1);
         this.line = paint;

@@ -7,6 +7,7 @@ import android.os.Looper;
 import android.view.Gravity;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
@@ -58,8 +59,15 @@ final class QuickSave {
             row.addView(load[i]);
             rows.addView(row);
         }
+        TextView note = new TextView(game);
+        note.setText(R.string.quick_note);
+        note.setTextSize(12);
+        note.setPadding(0, (int) (8 * d), 0, 0);
+        rows.addView(note);
+        ScrollView all = new ScrollView(game);
+        all.addView(rows);
         refresh();
-        dialog = new AlertDialog.Builder(game, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(R.string.quick_title).setView(rows)
+        dialog = new AlertDialog.Builder(game, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(R.string.quick_title).setView(all)
                 .setNegativeButton(R.string.keep_playing, null).create();
         dialog.setOnDismissListener(x -> {
             dialog = null;

@@ -53,6 +53,7 @@
     <string name="version">Versione %1$s</string>
     <string name="status_not_bundled">Questo APK è stato compilato senza questo gioco.</string>
     <string name="quick_title">Salvataggio rapido</string>
+    <string name="quick_note">I salvataggi rapidi non si aprono più dopo un aggiornamento dell\'app. Per conservare i progressi usa il salvataggio del gioco.</string>
     <string name="quick_save">Salva</string>
     <string name="quick_load">Carica</string>
     <string name="quick_empty">vuoto</string>

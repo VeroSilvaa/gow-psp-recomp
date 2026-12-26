@@ -58,6 +58,7 @@
     <string name="version">Version %1$s</string>
     <string name="status_not_bundled">This APK was built without this game.</string>
     <string name="quick_title">Quick save</string>
+    <string name="quick_note">Quick saves stop opening when the app is updated. To keep your progress, use the game\'s own save.</string>
     <string name="quick_save">Save</string>
     <string name="quick_load">Load</string>
     <string name="quick_empty">empty</string>
