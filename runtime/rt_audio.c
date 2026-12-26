@@ -112,6 +112,8 @@ static int sdl_open(void) {
     return 1;
 }
 
+#define PASSING_FRAMES 7938u       /* 180 ms: more would be heard as sound late for its picture */
+static int passing_full(void) { return g_stream && SDL_GetAudioStreamQueued(g_stream) / 4 > (int)PASSING_FRAMES; }
 static void sdl_put(const int16_t *s, uint32_t frames) { if (g_stream) SDL_PutAudioStreamData(g_stream, s, (int)(frames * 4)); }
 
 static void sdl_silence(uint32_t frames) {
@@ -168,6 +170,7 @@ static void sdl_close(void) {
 }
 #else
 static int sdl_open(void) { fprintf(stderr, "[audio] this build has no SDL3: no sound in real time\n"); return 1; }
+static int passing_full(void) { return 0; }
 static void sdl_put(const int16_t *s, uint32_t frames) { (void)s; (void)frames; }
 void rt_audio_host_sync(void) {}
 void rt_audio_pause(int on) { (void)on; }
@@ -188,6 +191,11 @@ int rt_audio_init(const AudioOptions *o) {
     return 1;
 }
 
+static uint64_t g_sound_end;  /* the frame after the last one that was not silent */
+static int g_passing;
+uint64_t rt_audio_silent_us(void) { return pos_to_us(g_flushed - g_sound_end); }
+void rt_audio_passing(int on) { g_passing = on; }
+
 void rt_audio_advance(uint64_t upto_us) {
     uint64_t to = us_to_pos(upto_us);
     static int16_t out[4096 * 2];
@@ -201,12 +209,12 @@ void rt_audio_advance(uint64_t upto_us) {
             int32_t v = m[i];
             if (v > 32767) { v = 32767; g_clipped++; }
             else if (v < -32768) { v = -32768; g_clipped++; }
-            if (v) g_nonzero++;
+            if (v) { g_nonzero++; g_sound_end = g_flushed + i / 2 + 1; }
             out[i] = (int16_t)v;
             m[i] = 0;
         }
         if (g_wav) { fwrite(out, 4, n, g_wav); g_wav_frames += n; }
-        sdl_put(out, n);
+        if (!g_passing || g_sound_end > g_flushed || !passing_full()) sdl_put(out, n);
         g_flushed += n;
     }
 }

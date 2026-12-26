@@ -17,6 +17,8 @@ void rt_audio_advance(uint64_t upto_us);
 /* Window mode, called once the wall clock has caught up with virtual time: keeps the device
  * queue at its target latency (refills after an underrun, trims clock drift). */
 void rt_audio_host_sync(void);
+uint64_t rt_audio_silent_us(void);  /* how long the sound handed out so far has been silent at its end */
+void rt_audio_passing(int on);     /* game time runs ahead of the clock: silence only fills the device queue up to a limit */
 void rt_audio_shutdown(uint64_t now_us);
 void rt_audio_report(void);
 /* Pauses / resumes the sound device (the quit question in the window). */

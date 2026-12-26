@@ -573,9 +573,20 @@ void rt_host_movie_opened(int on) {
     movie_rate(on);
 }
 
+/* Any other wait with the screen standing still and nothing to hear is passed over too, up to a limit: Ghost of Sparta
+ * waits 280 ms for its profile and a new sound stream before the menu. */
+#define STILL_MOST_US 400000
+static uint64_t g_still_us;  /* passed over since the last picture */
+static int still_wait(uint64_t next_virt) {
+    return rt_host_live() && !g_movie_rate && !g_closing && g_flip_at && next_virt > g_flip_at + MOVIE_PICTURE_US && g_still_us < STILL_MOST_US &&
+           rt_audio_silent_us() > MOVIE_PICTURE_US;
+}
+
 /* a picture is shown */
 static void closing_flip(void) {
     g_flip_at = k_now;
+    if (g_still_us > 50000) rt_log("[host] %.0f ms of a silent wait passed over\n", g_still_us / 1000.0);
+    g_still_us = 0;
     if (g_closing == 1 && g_closing_guess) g_closing = 0;  /* it goes on */
     if (g_closing != 2) return;
     g_closing = 0;
@@ -1115,6 +1126,13 @@ int rt_host_idle(uint64_t now_virt, uint64_t next_virt) {
     if (g_closing && ahead > 0 && next_virt > g_flip_at + MOVIE_PICTURE_US) {
         g_wall0 -= (uint64_t)ahead;
         g_passed_us += (uint64_t)ahead;
+        ahead = 0;
+    }
+    int still = still_wait(next_virt);
+    rt_audio_passing(still);
+    if (still && ahead > 0) {
+        g_wall0 -= (uint64_t)ahead;
+        g_still_us += (uint64_t)ahead;
         ahead = 0;
     }
     if (ahead > 0) {
