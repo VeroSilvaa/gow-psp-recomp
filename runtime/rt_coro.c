@@ -21,6 +21,9 @@
 
 #include "rt_fiber.h"
 #include "rt_kernel.h"
+#include "rt_state.h"
+
+RT_STATE_BEGIN  /* all of it belongs to a quick save */
 
 #define CO_FRAME 0x60u
 #define CO_STACK (16u << 20)

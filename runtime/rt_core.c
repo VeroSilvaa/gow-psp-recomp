@@ -1,5 +1,6 @@
 /* Core runtime: guest memory, function lookup, aborts, image loading. */
 #include "rt_internal.h"
+#include "rt_state.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,8 +21,12 @@ void rt_mem_init(void) {
 #ifdef _WIN32
     rt_mem = (uint8_t *)VirtualAlloc(NULL, RT_ARENA_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
+#ifdef __ANDROID__
+    rt_mem = rt_st_map(RT_FIXED_MEM, RT_ARENA_SIZE);
+#else
     rt_mem = (uint8_t *)mmap(NULL, RT_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (rt_mem == MAP_FAILED) rt_mem = NULL;
+#endif
 #endif
     if (!rt_mem) { fprintf(stderr, "rt: cannot reserve %u bytes of guest memory\n", RT_ARENA_SIZE); exit(1); }
 }

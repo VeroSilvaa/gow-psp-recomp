@@ -41,6 +41,9 @@ public class GameActivity extends SDLActivity implements Controllers.Listener {
     static native int nativeRenderer();
     static native String nativePerfText();
     static native void nativeVideo(int scale, int fps, int screen);
+    static native void nativeState(int what, String path);
+    static native int nativeStateResult();
+    static native void nativePause(boolean on);
     static native void nativeDevice(int graphicsKb, int thermal, int batteryDecidegrees);
 
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -111,6 +114,7 @@ public class GameActivity extends SDLActivity implements Controllers.Listener {
         SharedPreferences p = Games.prefs(this);
         touch = new TouchControlsView(this, p.getInt("touchOpacity", 55) / 100f, 0.75f + p.getInt("touchSize", 50) / 200f);
         mLayout.addView(touch, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (BuildConfig.DEBUG) touch.quick = new QuickSave(this, game())::show;
         perf = new TextView(this);
         perf.setTypeface(Typeface.MONOSPACE);
         perf.setTextSize(8);
@@ -218,6 +222,7 @@ public class GameActivity extends SDLActivity implements Controllers.Listener {
             Intent status = getApplicationContext().registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             if (status != null) battery = status.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
             nativeDevice(graphics, thermal, battery);
+            LogCopy.now(GameActivity.this);
             measure.postDelayed(this, 5000);
         }
     };

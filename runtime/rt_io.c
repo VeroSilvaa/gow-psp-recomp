@@ -30,6 +30,8 @@
 
 #include "amctrl.h"  /* PPSSPP ext/libkirk: pgd_open, pgd_decrypt_block */
 #include "rt_kernel.h"
+#include "rt_live.h"
+#include "rt_state.h"
 #include "rt_frames.h"
 
 #define SECTOR 2048u
@@ -89,6 +91,7 @@ static uint32_t disc_read(uint64_t off, uint8_t *dst, uint32_t len) {
     uint32_t got = disc_read_raw(off, dst, len);
     uint64_t ms = host_ms() - t0;
     rt_perf_us[RT_PERF_IO] += rt_frames_host_us() - u0;
+    atomic_fetch_add(&rt_live.disc_us, rt_frames_host_us() - u0);
     if (ms >= 50) rt_log("[io] slow disc read: %u bytes at sector 0x%llx took %llu ms of host time\n", len,
                          (unsigned long long)(off / SECTOR), (unsigned long long)ms);
     return got;
@@ -187,7 +190,9 @@ static int iso_lookup(const char *path, IsoEntry *out) {
 }
 
 /* --- paths -------------------------------------------------------------------- */
+RT_STATE_BEGIN
 static char g_cwd[512] = "disc0:/";
+RT_STATE_END
 enum { DEV_NONE, DEV_DISC, DEV_MS0 };
 
 /* Splits "dev:/a/b" (or a cwd-relative path) into a device and a normalized path below it. */
@@ -275,7 +280,17 @@ typedef struct {
     uint32_t pgd_offset;  /* where the PGD header starts (0x90 in an EDAT file) */
     char path[256];
 } Fd;
+RT_STATE_BEGIN
 static Fd g_fd[MAX_FD];
+RT_STATE_END
+
+#ifdef __ANDROID__
+/* what a quick save can't hold: a file open on the memory stick, a folder being listed, an encrypted file */
+int rt_io_state_busy(void) {
+    for (int i = 0; i < MAX_FD; i++) if (g_fd[i].used && (g_fd[i].host || g_fd[i].ents || g_fd[i].pgd)) return 1;
+    return 0;
+}
+#endif
 
 static int fd_alloc(void) {
     for (int i = 3; i < MAX_FD; i++) if (!g_fd[i].used) { memset(&g_fd[i], 0, sizeof(Fd)); g_fd[i].used = 1; return i; }

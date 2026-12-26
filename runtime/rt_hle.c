@@ -11,6 +11,9 @@
 #include "rt_ge.h"
 #include "rt_host.h"
 #include "rt_kernel.h"
+#include "rt_state.h"
+
+RT_STATE_BEGIN  /* all of it belongs to a quick save */
 
 int rt_hle_verbose;
 const char *volatile rt_hle_last = "";
@@ -91,7 +94,13 @@ void rt_hle_report(void) {
 /* 59.94 Hz, or --fps N (docs/dev-history/phase13-graphics.md): the vblank period, the vblank count and the
  * flip pacing follow it. Both games step their logic by elapsed time, so they keep their speed. */
 static uint32_t g_vblank_us = 16683u;
+/* The count goes on from where it is when the rate changes (a movie, the automatic rate): counted as time / period it
+ * jumped, at 30 s from 900 to 1800, and a movie player that times its pictures by it left out most of them. */
+static uint64_t g_vblank_t0, g_vblank_n0;  /* the last vblank before the change: when, and its number */
 void rt_display_set_hz(double hz) {
+    uint64_t n = (k_now - g_vblank_t0) / g_vblank_us;
+    g_vblank_t0 += n * g_vblank_us;
+    g_vblank_n0 += n;
     g_vblank_us = hz >= 30 && hz <= 1000 && (hz < 59.5 || hz > 60.5) ? (uint32_t)(1e6 / hz + 0.5) : 16683u;
 }
 double rt_display_hz(void) { return g_vblank_us == 16683u ? 59.94 : 1e6 / g_vblank_us; }
@@ -126,12 +135,14 @@ static void hle_DisplaySetFrameBuf(RtCtx *c) {
     RET(0);
 }
 static void hle_DisplayWaitVblankStart(RtCtx *c) {
-    uint64_t next = (k_now / VBLANK_US + 1) * VBLANK_US;
+    uint64_t next = g_vblank_t0 + ((k_now - g_vblank_t0) / VBLANK_US + 1) * VBLANK_US;
     k_wait(WT_VBLANK, 0, next - k_now);
     RET(0);
 }
-static void hle_DisplayGetVcount(RtCtx *c) { RET((uint32_t)(k_now / VBLANK_US)); }
-static void hle_DisplayGetFramePerSec(RtCtx *c) { c->fpr[0].f = VBLANK_US == 16683u ? 59.9400599f : 1e6f / (float)VBLANK_US; RET(0); }
+static void hle_DisplayGetVcount(RtCtx *c) { RET((uint32_t)(g_vblank_n0 + (k_now - g_vblank_t0) / VBLANK_US)); }
+/* Only the games' movie player asks, once per movie, and works out from it when each picture is due: played live, a movie
+ * has the PSP's rate whatever the game's is (rt_host_movie_opened). A 30 here left every picture late: none was shown. */
+static void hle_DisplayGetFramePerSec(RtCtx *c) { c->fpr[0].f = rt_host_live() || VBLANK_US == 16683u ? 59.9400599f : 1e6f / (float)VBLANK_US; RET(0); }
 
 /* --- GE (graphics engine): lists are accepted and counted, nothing is drawn yet -- */
 static uint32_t g_ge_lists;
@@ -301,3 +312,13 @@ const HleEntry rt_hle_misc[] = {
     {"sceKernelStdin", hle_Stdin}, {"sceKernelStdout", hle_Stdout}, {"sceKernelStderr", hle_Stderr},
     {NULL, NULL},
 };
+
+#ifdef __ANDROID__
+uint64_t rt_display_state_frames(void) { return g_frames; }
+/* the count of frames and the display's rate are this run's, not the save's */
+void rt_display_state_loaded(uint64_t frames, double hz) {
+    g_frames = frames;
+    rt_display_set_hz(hz);
+    g_next_flip = 0;
+}
+#endif

@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "rt_kernel.h"
+#include "rt_state.h"
 
 #define VOICES 32
 #define VOL_MAX 0x1000
@@ -234,7 +235,9 @@ typedef struct {
     uint64_t mixes, keyons;
 } Sas;
 
+RT_STATE_BEGIN
 static Sas g_sas;
+RT_STATE_END
 
 /* PSX SPU noise: a 16-bit LFSR clocked by a timer; the PSP's 6-bit frequency is taken as the
  * SPU's 4-bit shift and 2-bit step. */
@@ -360,7 +363,7 @@ static const RevPreset k_rev[9] = {
 static void rev_set_type(Sas *s, int type) {
     if (type == s->rev_type) return;
     s->rev_type = type;
-    if (!s->rev_buf) s->rev_buf = (int16_t *)calloc(REV_BUF, sizeof(int16_t));
+    if (!s->rev_buf) s->rev_buf = (int16_t *)rt_st_alloc(REV_BUF, sizeof(int16_t));
     if (type >= 0) { s->rev_pos = REV_BUF - k_rev[type].size; memset(s->rev_buf, 0, REV_BUF * sizeof(int16_t)); }
     else s->rev_pos = 0;
 }

@@ -44,11 +44,13 @@ uint32_t rt_host_input_shown(uint8_t *lx, uint8_t *ly);
 void rt_host_record_close(void);
 /* A headless replay needs rt_host_idle too: the recording has virtual-time skips (--fps). */
 int rt_host_wants_idle(void);
+int rt_host_live(void);  /* played in a window, in real time (not a scripted run, which must repeat exactly) */
 
 /* Movie skipping (rt_mpeg.c asks, rt_host.c answers): a movie is showing pictures, and has the
  * player pressed a skip key (Enter, Space, a mouse button, gamepad Start or Cross) since? Only
  * live input in the window skips; scripted runs stay deterministic. */
 void rt_host_movie_playing(int on);
+void rt_host_movie_opened(int on);  /* the game has a movie player, made and not yet deleted: the display goes at the PSP's 60 Hz */
 int rt_host_take_movie_skip(void);
 
 /* The display's refresh (rt_hle.c): 59.94 Hz, or --fps N. */

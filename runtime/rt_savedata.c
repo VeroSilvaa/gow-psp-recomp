@@ -35,6 +35,9 @@
 #endif
 
 #include "rt_kernel.h"
+#include "rt_state.h"
+
+RT_STATE_BEGIN  /* all of it belongs to a quick save */
 
 const char *rt_savedata_slot;
 

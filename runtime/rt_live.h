@@ -11,6 +11,7 @@ typedef struct {
     _Atomic uint64_t work_us;     /* the game's thread at work: not asleep, not waiting for a picture to draw into */
     _Atomic uint64_t acquire_us;  /* waiting for that picture (the graphics chip or the display is behind) */
     _Atomic uint64_t gpu_us;      /* the graphics chip at work (by fences) */
+    _Atomic uint64_t disc_us, movie_us, events_us, sleep_us;  /* the game's thread: reading the disc, waiting for a movie's picture, in SDL's events, ahead of time */
     _Atomic uint64_t behind_us;   /* how late pictures came because there was too much to do */
     _Atomic uint64_t dry;         /* times the sound device ran dry */
     _Atomic uint64_t pipelines;   /* pipelines made while playing (each one can be a stutter) */

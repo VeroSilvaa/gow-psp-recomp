@@ -17,6 +17,9 @@
 #include "rt_at3dec.h"
 #include "rt_audio.h"
 #include "rt_kernel.h"
+#include "rt_state.h"
+
+RT_STATE_BEGIN  /* all of it belongs to a quick save */
 
 #define CODEC_AT3PLUS 0x1000
 #define CODEC_AT3 0x1001
@@ -880,3 +883,14 @@ const HleEntry rt_hle_atrac[] = {
     {"sceAtracGetAtracID", hle_AtracGetAtracID}, {"sceAtracReleaseResources", hle_Zero},
     {NULL, NULL},
 };
+
+#ifdef __ANDROID__
+/* A decoder is not part of a quick save: a new one takes a frame to join the one before it. */
+void rt_atrac_state(int loaded) {
+    for (int i = 0; i < MAX_IDS; i++) {
+        Atrac *a = &g_at[i];
+        if (!loaded) { rt_at3dec_close(a->dec); a->dec = NULL; }
+        else a->dec = a->used && a->dec ? rt_at3dec_open(a->info.codec == CODEC_AT3PLUS, a->info.numChan, a->info.sampleSize) : NULL;
+    }
+}
+#endif

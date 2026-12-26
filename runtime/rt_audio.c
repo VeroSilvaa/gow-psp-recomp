@@ -21,6 +21,7 @@
 #include "rt_audio.h"
 #include "rt_kernel.h"
 #include "rt_live.h"
+#include "rt_state.h"
 #include "rt_fiber.h"
 
 #define RING (1u << 18)            /* mix ring, in stereo frames (~5.9 s) */
@@ -48,9 +49,11 @@ typedef struct {
     int music;             /* it has output a block sceAtrac decoded: --music-volume applies, else --sfx-volume */
 } AudioCh;
 
+RT_STATE_BEGIN
 static AudioCh g_ch[NCH];
 static int32_t g_ring[RING * 2];
 static uint64_t g_flushed;     /* frames before this are final and have gone to the sinks */
+RT_STATE_END
 static uint64_t g_nonzero, g_clipped;   /* nonzero / clipped output samples */
 static FILE *g_wav;
 static uint64_t g_wav_frames;

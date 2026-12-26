@@ -265,6 +265,7 @@ static void setup_refresh(void) {
 }
 
 int rt_host_wants_idle(void) { return g_nskips > 0; }
+int rt_host_live(void) { return g_o.window && !g_script && !g_rec; }
 
 /* headless replay: the virtual-time skips the window made, at the same points */
 static void replay_skips(uint64_t now, uint64_t next) {
@@ -536,6 +537,21 @@ static void screenshot(void) {
     if (ok) printf("[host] screenshot %s\n", path);
 }
 
+/* The game shows each picture of a movie (30 a second) for two refreshes of the PSP's 60 Hz display: at 30 it would
+ * play at half speed while the sound goes on. So a movie always has 60, and the game's own rate comes back after it. From when the game
+ * makes its player, before it sets picture against sound: changed later, the movie stayed out of step and lost pictures. */
+static double g_rate_after;
+static int g_movie_rate;
+static void movie_rate(int on) {
+    if (on == g_movie_rate) return;
+    g_movie_rate = on;
+    if (on) g_rate_after = rt_display_hz();
+    rt_display_set_hz(on ? 60 : g_rate_after);
+    atomic_store(&rt_live.rate, on ? 60 : (int)(g_rate_after + 0.5));
+}
+
+void rt_host_movie_opened(int on) { if (rt_host_live()) movie_rate(on); }
+
 void rt_host_movie_playing(int on) {
     if (on != g_movie_on) g_skip_req = 0;
     g_movie_on = on;
@@ -644,7 +660,8 @@ static int confirm_quit(void) {
     return answer;
 }
 
-static void pump(void) {
+static void pump_main(void *unused) {
+    (void)unused;
     SDL_Event e;
     int ask = 0;
     while (SDL_PollEvent(&e)) {
@@ -702,6 +719,13 @@ static void pump(void) {
     update_cursor();
     g_last_pump = now_us();
 }
+/* Reading events and controllers reaches Java on Android, which aborts the app on any stack but the thread's own; and
+ * this is also called from a thread of the game (its long calculations let the clock go on: k_eat). */
+static void pump(void) {
+    uint64_t t0 = now_us();
+    rt_fiber_call_main(pump_main, NULL);
+    atomic_fetch_add(&rt_live.events_us, now_us() - t0);
+}
 
 /* No graphics device for the hardware renderer (no Direct3D 12 or Vulkan driver, issue #27): the
  * software renderer draws instead, slower but the same picture at 1x; the launcher's log summary
@@ -724,6 +748,7 @@ static int g_auto, g_rate_top = 2, g_rate_at = 2;  /* indices into k_rates */
 static uint64_t g_sleep_us;                        /* asleep in rt_host_idle, in all */
 
 static void set_rate(int hz) {
+    if (g_movie_rate) { g_rate_after = hz; return; }
     rt_display_set_hz(hz);
     atomic_store(&rt_live.rate, hz);
 }
@@ -778,6 +803,7 @@ static void live_frame(void) {
     uint64_t due = 1000000u / (unsigned)atomic_load(&rt_live.rate);
     if (took > due + due / 4 && took - (slept < took ? slept : took) > due + due / 10) atomic_fetch_add(&rt_live.behind_us, took - due);
     if (!g_auto) return;
+    if (g_movie_rate) { t0 = 0; return; }  /* says nothing about the game */
     if (!t0) { t0 = now; n = calm = bad = 0; work_sum = 0; gpu0 = atomic_load(&rt_live.gpu_us); behind0 = atomic_load(&rt_live.behind_us); return; }
     n++;
     work_sum += work;
@@ -1017,6 +1043,7 @@ int rt_host_idle(uint64_t now_virt, uint64_t next_virt) {
             ahead = (int64_t)(g_wall0 + (next_virt - g_virt0)) - (int64_t)now_us();
         }
         g_sleep_us += now_us() - asleep;
+        atomic_store(&rt_live.sleep_us, g_sleep_us);
     } else if ((rt_display_hz() > 61 || !g_o.slow_down) && next_virt > now_virt && -ahead >= SKIP_MIN_US && -ahead <= SKIP_MAX_US) {
         /* never skip past the sound a channel still has queued: its next block would start late and
          * leave a dropout (heard as choppy sound over the music); what can't be skipped now is
@@ -1040,6 +1067,11 @@ int rt_host_idle(uint64_t now_virt, uint64_t next_virt) {
     if (now_us() - g_last_pump > 16000) pump();
     return g_quit;
 }
+
+#ifdef __ANDROID__
+int rt_host_state_wait(void) { pump(); return g_quit; }
+void rt_host_state_resume(void) { g_anchored = 0; k_idle_skip = 0; }
+#endif
 
 /* RT_TEST_KEYS="FRAME:NAME[:N],...": for tests of the bindings without a focused window, key NAME (an SDL key
  * name or Mouse Left...) counts as held from shown frame FRAME for N frames (default 6), as if it were pressed. */
@@ -1165,6 +1197,7 @@ int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t for
 int rt_host_idle(uint64_t now_us, uint64_t next_us) { replay_skips(now_us, next_us); return 0; }
 static int live_input(uint32_t *b, int *lx, int *ly, uint64_t now_us) { (void)b; (void)lx; (void)ly; (void)now_us; return 0; }
 void rt_host_movie_playing(int on) { (void)on; }
+void rt_host_movie_opened(int on) { (void)on; }
 int rt_host_take_movie_skip(void) { return replay_movie_skip(); }
 void rt_host_rumble(float strength, int ms) { (void)strength; (void)ms; }
 #endif

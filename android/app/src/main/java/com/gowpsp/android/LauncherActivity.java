@@ -77,6 +77,7 @@ public class LauncherActivity extends Activity implements Controllers.Listener {
         super.onStart();
         controllers.start();
         showPad();
+        if (BuildConfig.DEBUG) new Thread(() -> LogCopy.now(this)).start();
     }
 
     @Override

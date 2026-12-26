@@ -1594,6 +1594,14 @@ static int rtt_tracing(void) {
 }
 
 void ge_memory_changed(void) { g_mem_gen++; g_flip++; }
+#ifdef __ANDROID__
+void rt_ge_state_loaded(void) {
+    ge_memory_changed();
+    ge_clut_changed();
+    ge_matrix_version++;
+    ge_setup_dirty = 1;
+}
+#endif
 
 static uint64_t hash_bytes(const uint8_t *p, size_t n, uint64_t h) {
     h ^= (uint64_t)n * 0x9E3779B97F4A7C15ull;

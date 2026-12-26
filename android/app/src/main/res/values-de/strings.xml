@@ -52,4 +52,13 @@
     <string name="close">Schließen</string>
     <string name="version">Version %1$s</string>
     <string name="status_not_bundled">Dieses APK wurde ohne dieses Spiel gebaut.</string>
+    <string name="quick_title">Schnellspeichern</string>
+    <string name="quick_save">Speichern</string>
+    <string name="quick_load">Laden</string>
+    <string name="quick_empty">leer</string>
+    <string name="quick_saved">Gespeichert</string>
+    <string name="quick_loaded">Geladen</string>
+    <string name="quick_busy">Jetzt nicht: ein Film oder eine Datei ist offen. Gleich noch einmal versuchen.</string>
+    <string name="quick_other">Dieser Stand stammt aus einer anderen Version der App</string>
+    <string name="quick_failed">Hat nicht geklappt</string>
 </resources>

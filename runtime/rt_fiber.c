@@ -97,6 +97,38 @@ __asm__(
     ".size rt_call_on_, .-rt_call_on_\n");
 #endif
 
+#ifdef __ANDROID__
+#include "rt_state.h"
+#define SLOTS 1024
+#define SLOT ((size_t)16 << 20)
+RT_STATE_BEGIN
+static RtFiber *g_slot[SLOTS];  /* whose stack each place is */
+RT_STATE_END
+static uint8_t *g_stacks;
+static void *stack_new(RtFiber *f) {
+    if (!g_stacks) g_stacks = rt_st_map(RT_FIXED_STACK, SLOTS * SLOT);
+    if (g_stacks && f->size <= SLOT)
+        for (int i = 0; i < SLOTS; i++) if (!g_slot[i]) { g_slot[i] = f; return g_stacks + (size_t)i * SLOT; }
+    return MAP_FAILED;
+}
+static void stack_free(RtFiber *f) {
+    madvise(f->stack, f->size, MADV_DONTNEED);
+    g_slot[((uint8_t *)f->stack - g_stacks) / SLOT] = NULL;
+}
+void rt_fiber_state_stacks(void (*each)(void *lo, size_t size)) {
+    for (int i = 0; i < SLOTS; i++) {
+        const RtFiber *f = g_slot[i];
+        if (f) each(f->sp, (size_t)((uint8_t *)f->stack + f->size - (uint8_t *)f->sp));
+    }
+}
+void rt_fiber_state_drop(void) { if (g_stacks) madvise(g_stacks, SLOTS * SLOT, MADV_DONTNEED); }
+#define calloc rt_st_alloc
+#define free rt_st_free
+#else
+#define stack_new(f) mmap(NULL, (f)->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+#define stack_free(f) munmap((f)->stack, (f)->size)
+#endif
+
 static RtFiber *g_main_fiber;  /* the one on the thread's own stack */
 static int g_on_main = 1;
 
@@ -120,7 +152,7 @@ RtFiber *rt_fiber_create(size_t stack_size, RtFiberProc proc, void *arg) {
     f->arg = arg;
     f->size = (stack_size + 0xFFFFu) & ~(size_t)0xFFFFu;
     /* only the pages used take memory; the lowest 64 KB (pages may be 16 KB) stop an overflow */
-    f->stack = mmap(NULL, f->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    f->stack = stack_new(f);
     if (f->stack == MAP_FAILED) { fprintf(stderr, "rt: no memory for a fiber's stack\n"); exit(1); }
     mprotect(f->stack, 0x10000, PROT_NONE);
     uint64_t *top = (uint64_t *)((uint8_t *)f->stack + f->size - 64);  /* 16-byte aligned */
@@ -146,7 +178,7 @@ void rt_fiber_switch(RtFiber *from, RtFiber *to) {
 
 void rt_fiber_delete(RtFiber *f) {
     if (!f) return;
-    if (f->stack) munmap(f->stack, f->size);
+    if (f->stack) stack_free(f);
     free(f);
 }
 

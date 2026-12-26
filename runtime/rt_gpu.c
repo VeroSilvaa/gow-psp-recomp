@@ -646,6 +646,18 @@ void rt_gpu_set_scale(int s) {
     printf("[gpu] internal resolution %dx (%dx%d) from here\n", s, DISP_W * s, DISP_H * s);
 }
 
+#ifdef __ANDROID__
+/* A quick save was loaded: what was drawn before says nothing about memory now. */
+void rt_gpu_state_loaded(void) {
+    for (int i = 0; i < g_ntargets; i++) {
+        Target *k = &g_targets[i];
+        k->ux0 = k->uy0 = k->ux1 = k->uy1 = 0;
+        k->ds_init = 0;
+        k->version++;
+    }
+}
+#endif
+
 /* Position of addr in target t when it uses this pitch and pixel size. */
 static int locate(const Target *t, uint32_t addr, uint32_t pitch, int bpp, int *x, int *y) {
     if (t->pitch != pitch || t->bpp != bpp || addr < t->addr) return 0;

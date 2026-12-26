@@ -7,6 +7,7 @@ import android.graphics.RectF;
 import android.util.SparseIntArray;
 import android.view.MotionEvent;
 import android.view.View;
+import java.util.Arrays;
 
 final class TouchControlsView extends View {
     static final int CIRCLE = 8192;
@@ -25,8 +26,10 @@ final class TouchControlsView extends View {
     static final int START = 8;
     static final int TRIANGLE = 4096;
     static final int UP = 16;
+    private static final int QUICK = 1 << 30;  // o botao do salvamento rapido, que o jogo nao ve
+    Runnable quick;
     private final float alpha;
-    private final Btn[] btns;
+    private Btn[] btns;
     private int buttons;
     private float dcx;
     private float dcy;
@@ -73,6 +76,10 @@ final class TouchControlsView extends View {
     TouchControlsView(Context context, float f, float f2) {
         super(context);
         this.btns = new Btn[]{new Btn(TRIANGLE, "△", -10497099, true), new Btn(CIRCLE, "○", -1546389, true), new Btn(CROSS, "✕", -8410904, true), new Btn(SQUARE, "□", -2061360, true), new Btn(LT, "L", -1, false), new Btn(RT, "R", -1, false), new Btn(1, "SELECT", -1, false), new Btn(START, "START", -1, false)};
+        if (BuildConfig.DEBUG) {
+            this.btns = Arrays.copyOf(this.btns, this.btns.length + 1);
+            this.btns[this.btns.length - 1] = new Btn(QUICK, "SAVE", -1517136, false);
+        }
         this.fill = new Paint(1);
         Paint paint = new Paint(1);
         this.line = paint;
@@ -127,6 +134,7 @@ final class TouchControlsView extends View {
         RectF rectF4 = this.btns[7].r;
         float f11 = this.u;
         rectF4.set((0.3f * f11) + f9, 0.4f * f11, f9 + (2.6f * f11), f11 * 1.1f);
+        if (this.btns.length > 8) this.btns[8].r.set(f9 + 2.9f * f11, 0.4f * f11, f9 + 4.7f * f11, f11 * 1.1f);
     }
 
     private static void set(Btn btn, float f, float f2, float f3) {
@@ -274,6 +282,14 @@ final class TouchControlsView extends View {
         if (i3 == C_BUTTON) {
             int iButtonAt = buttonAt(f, f2);
             if (iButtonAt == 0 || iButtonAt == this.ownerBit.get(i, 0)) {
+                return;
+            }
+            if (iButtonAt == QUICK) {
+                if (z && this.quick != null) {
+                    performHapticFeedback(1);
+                    release();
+                    this.quick.run();
+                }
                 return;
             }
             this.ownerBit.put(i, iButtonAt);

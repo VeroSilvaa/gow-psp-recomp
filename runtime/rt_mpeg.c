@@ -33,8 +33,12 @@
 #include "rt_frames.h"
 #include "rt_ge.h"
 #include "rt_h264dec.h"
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #include "rt_host.h"
 #include "rt_kernel.h"
+#include "rt_live.h"
 
 #define MPEG_MEMSIZE 0x10000u
 #define MPEG_AVC_ES_SIZE 2048u
@@ -317,7 +321,10 @@ static int next_audio_au(Mpeg *m) {
     }
 }
 
+static void video_job_end(void);
+
 static void demux_reset(Mpeg *m) {
+    video_job_end();
     es_reset(&m->ves); es_reset(&m->aes);
     memset(&m->vmarks, 0, sizeof(m->vmarks));
     memset(&m->amarks, 0, sizeof(m->amarks));
@@ -334,6 +341,7 @@ static void demux_reset(Mpeg *m) {
 
 static void mpeg_free(Mpeg *m) {
     demux_reset(m);
+    rt_host_movie_opened(0);
     es_free(&m->ves); es_free(&m->aes); es_free(&m->vau); es_free(&m->aau);
     memset(m, 0, sizeof(*m));
 }
@@ -380,6 +388,102 @@ static int decode_video(Mpeg *m, RtH264Pic *pic) {
     g_total_video++;
     return 1;
 }
+
+/* The next picture is decoded and converted on another core while the caller sleeps through the time the PSP's decoder
+ * takes: on a phone this is most of a picture's time, and on the game's thread it held up the sound and the display.
+ * The game's memory is written only by the game's thread, when the job is over. */
+static struct {
+    Es au;              /* the access unit, taken from m->vau */
+    RtH264Dec *dec;
+    int width, mode, bpp, result, height, busy;
+    uint8_t *pixels;
+    size_t room;
+} g_job;
+
+static uint64_t g_job_us, g_job_max;  /* host time of the pictures */
+static int g_job_n;
+
+static void video_job_decode(void) {
+    RtH264Pic pic;
+    g_job.result = g_job.dec ? rt_h264dec_decode(g_job.dec, g_job.au.p, (int)g_job.au.len, &pic) : -1;
+    if (g_job.result != 1) return;
+    if (pic.width < g_job.width) g_job.width = pic.width;
+    g_job.height = pic.height;
+    size_t row = (size_t)g_job.width * (size_t)g_job.bpp, need = row * (size_t)pic.height;
+    if (need > g_job.room) {
+        uint8_t *p = realloc(g_job.pixels, need);
+        if (!p) { g_job.result = -1; return; }
+        g_job.pixels = p;
+        g_job.room = need;
+    }
+    for (int y = 0; y < pic.height; y++) yuv_row(&pic, y, g_job.width, g_job.mode, g_job.pixels + (size_t)y * row);
+}
+
+static void video_job_run(void) {
+    uint64_t t0 = rt_frames_host_us();
+    video_job_decode();
+    uint64_t us = rt_frames_host_us() - t0;
+    g_job_us += us;
+    if (us > g_job_max) g_job_max = us;
+    if (++g_job_n == 150) {  /* 5 s of movie */
+        rt_log("[mpeg] a picture takes %.1f ms, at most %.1f\n", g_job_us / 1000.0 / g_job_n, g_job_max / 1000.0);
+        g_job_us = g_job_max = 0;
+        g_job_n = 0;
+    }
+}
+
+#ifndef _WIN32
+static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_job_cv = PTHREAD_COND_INITIALIZER;
+static int g_job_state, g_job_thread;  /* 0 none, 1 to do, 2 done; -1 no thread */
+static void *video_main(void *arg) {
+    (void)arg;
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "gow movie");
+#endif
+    pthread_mutex_lock(&g_job_lock);
+    for (;;) {
+        while (g_job_state != 1) pthread_cond_wait(&g_job_cv, &g_job_lock);
+        pthread_mutex_unlock(&g_job_lock);
+        video_job_run();
+        pthread_mutex_lock(&g_job_lock);
+        g_job_state = 2;
+        pthread_cond_broadcast(&g_job_cv);
+    }
+    return NULL;
+}
+static void video_job_start(void) {
+    if (!g_job_thread) {
+        pthread_t t;
+        g_job_thread = pthread_create(&t, NULL, video_main, NULL) ? -1 : 1;
+        if (g_job_thread == 1) pthread_detach(t);
+    }
+    g_job.busy = 1;
+    if (g_job_thread < 0) { video_job_run(); g_job_state = 2; return; }
+    pthread_mutex_lock(&g_job_lock);
+    g_job_state = 1;
+    pthread_cond_broadcast(&g_job_cv);
+    pthread_mutex_unlock(&g_job_lock);
+}
+static int video_job_done(void) {
+    pthread_mutex_lock(&g_job_lock);
+    int done = g_job_state == 2;
+    pthread_mutex_unlock(&g_job_lock);
+    return done;
+}
+static void video_job_end(void) {
+    if (!g_job.busy) return;
+    pthread_mutex_lock(&g_job_lock);
+    while (g_job_state != 2) pthread_cond_wait(&g_job_cv, &g_job_lock);
+    g_job_state = 0;
+    pthread_mutex_unlock(&g_job_lock);
+    g_job.busy = 0;
+}
+#else
+static void video_job_start(void) { g_job.busy = 1; video_job_run(); }
+static int video_job_done(void) { return 1; }
+static void video_job_end(void) { g_job.busy = 0; }
+#endif
 
 /* Decodes the frame in m->aau into 2048 stereo samples; returns the number of samples */
 static int decode_audio(Mpeg *m, int16_t *out) {
@@ -470,9 +574,15 @@ static void hle_MpegCreate(RtCtx *c) {
     m->next_packet = ring_packet;
     m->vscan = 4;
     g_movies++;
+    rt_host_movie_opened(1);
     delay_us(29000);
     RET(0);
 }
+
+#ifdef __ANDROID__
+int rt_mpeg_state_busy(void) { return g_mpeg.used; }  /* no quick save in a movie */
+void rt_mpeg_state_drop(void) { if (g_mpeg.used) mpeg_free(&g_mpeg); }
+#endif
 
 static void hle_MpegDelete(RtCtx *c) {
     Mpeg *m = ctx_of(A0);
@@ -657,6 +767,37 @@ static void hle_MpegGetAtracAu(RtCtx *c) {
 }
 
 /* (mpeg, au, frameWidth, buffer, init): decodes the AU sceMpegGetAvcAu found */
+static void video_start(Mpeg *m, uint32_t fw) {
+    video_job_end();
+    if (!m->h264) m->h264 = rt_h264dec_open();
+    Es au = g_job.au; g_job.au = m->vau; m->vau = au;
+    m->have_vau = 0;
+    g_job.dec = m->h264;
+    g_job.mode = m->pixel_mode;
+    g_job.bpp = m->pixel_mode == PIX_8888 ? 4 : 2;
+    g_job.width = (int)(fw < 2048 ? fw : 2048);
+    video_job_start();
+}
+
+/* waits for the picture being decoded and puts it into the game's memory; with none new, the one before again */
+static void video_take(Mpeg *m, uint32_t buffer, uint32_t fw, uint32_t init) {
+    if (g_job.busy) {
+        uint64_t t0 = rt_frames_host_us();
+        video_job_end();
+        atomic_fetch_add(&rt_live.movie_us, rt_frames_host_us() - t0);
+        if (g_job.result < 0) { m->errors++; g_total_errors++; }
+        if (g_job.result == 1) { m->video_frames++; g_total_video++; }
+    }
+    int got = g_job.result == 1;
+    uint32_t pitch = fw * (uint32_t)g_job.bpp;
+    size_t row = (size_t)g_job.width * (size_t)g_job.bpp;
+    if (got && fw <= 2048 && (uint32_t)g_job.width <= fw && valid_range(buffer, pitch * (uint32_t)g_job.height)) {
+        for (int y = 0; y < g_job.height; y++) memcpy(rt_ptr(buffer + (uint32_t)y * pitch), g_job.pixels + (size_t)y * row, row);
+        rt_ge_cpu_wrote(buffer, pitch, g_job.width, g_job.height, g_job.bpp);
+    }
+    if (init) rt_w32(init, got ? 1 : 0);
+}
+
 static void hle_MpegAvcDecode(RtCtx *c) {
     Mpeg *m = ctx_of(A0);
     if (!m) RET(-1);
@@ -669,18 +810,22 @@ static void hle_MpegAvcDecode(RtCtx *c) {
         delay_us(DELAY_AVC_DECODE);
         RET(0);
     }
-    RtH264Pic pic;
-    int got = decode_video(m, &pic);
-    if (got) {
-        int bpp = m->pixel_mode == PIX_8888 ? 4 : 2, w = pic.width < (int)fw ? pic.width : (int)fw;
-        uint32_t pitch = fw * (uint32_t)bpp;
-        if (fw <= 2048 && valid_range(buffer, pitch * (uint32_t)pic.height)) {
-            for (int y = 0; y < pic.height; y++) yuv_row(&pic, y, w, m->pixel_mode, rt_ptr(buffer + (uint32_t)y * pitch));
-            rt_ge_cpu_wrote(buffer, pitch, w, pic.height, bpp);
-        }
+    /* Played live, a picture is decoded ahead, while the one before it is on the screen: this call gives the picture of
+     * the call before (the second gives the first again) and starts on its own. With only the PSP's few ms per picture
+     * a phone came late, and the game leaves out late pictures: the movie jumped, or stood still for good. */
+    int live = rt_host_live(), first = !m->video_frames;
+    if (live && !first) {
+        for (int i = 0; i < 8 && g_job.busy && !video_job_done(); i++) delay_us(500);  /* late: a little for the other threads */
+        if (m->skipped || !m->h264) RET(0);  /* the movie was closed meanwhile */
+        video_take(m, buffer, fw, init);
+        video_start(m, fw);
+        delay_us(DELAY_AVC_DECODE);
+        RET(0);
     }
-    if (init) rt_w32(init, got ? 1 : 0);
-    delay_us(m->video_frames <= 1 ? DELAY_AVC_FIRST : DELAY_AVC_DECODE);
+    video_start(m, fw);
+    delay_us(first ? DELAY_AVC_FIRST : DELAY_AVC_DECODE);
+    if (!g_job.busy) RET(0);
+    video_take(m, buffer, fw, init);
     RET(0);
 }
 

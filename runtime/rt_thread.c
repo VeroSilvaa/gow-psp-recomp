@@ -12,6 +12,9 @@
 #include <time.h>
 
 #include "rt_kernel.h"
+#include "rt_state.h"
+
+RT_STATE_BEGIN  /* all of it belongs to a quick save */
 
 #define MAX_OBJ 4096
 #define FIBER_STACK (16u << 20)
@@ -218,7 +221,7 @@ static void thread_free(KThread *t) {
     if (t->fiber && t != k_cur) { rt_fiber_delete(t->fiber); t->fiber = NULL; }
     if (t->stack_addr) k_free(t->stack_addr);
     k_obj_free(t->uid);
-    free(t);
+    rt_st_free(t);
 }
 
 static void thread_exit(KThread *t, int32_t status, int del) {
@@ -238,14 +241,14 @@ static void thread_main(void *arg) {
 }
 
 KThread *k_thread_create(const char *name, uint32_t entry, int prio, uint32_t stack_size, uint32_t attr) {
-    KThread *t = (KThread *)calloc(1, sizeof(*t));
+    KThread *t = (KThread *)rt_st_alloc(1, sizeof(*t));
     if (name) strncpy(t->name, name, sizeof(t->name) - 1);
     t->entry = entry;
     t->prio = t->init_prio = prio;
     t->attr = attr;
     t->stack_size = (stack_size < 0x200 ? 0x200 : stack_size + 0xFF) & ~0xFFu;
     t->stack_addr = k_alloc(t->stack_size, 1, 0x100);
-    if (!t->stack_addr) { free(t); return NULL; }
+    if (!t->stack_addr) { rt_st_free(t); return NULL; }
     if (!(attr & 0x00100000)) memset(rt_ptr(t->stack_addr), 0xFF, t->stack_size);  /* unless NO_FILLSTACK */
     t->gp = RT_GP;
     t->status = TS_DORMANT;
@@ -305,6 +308,9 @@ int k_run_scheduler(uint32_t cpu_ms_limit) {
     clock_t start = clock();
     int result = 0;
     for (;;) {
+#ifdef __ANDROID__
+        rt_state_poll();
+#endif
         if (g_stopping) { result = rt_last_abort.kind; break; }
         KThread *t = pick_ready();
         if (!t) {
@@ -460,7 +466,7 @@ static void hle_GetSystemTimeLow(RtCtx *c) { k_now++; RET((uint32_t)k_now); }
 typedef struct { char name[32]; int32_t count, max; uint32_t attr; int uid; } Sema;
 
 static void hle_CreateSema(RtCtx *c) {
-    Sema *s = (Sema *)calloc(1, sizeof(*s));
+    Sema *s = (Sema *)rt_st_alloc(1, sizeof(*s));
     if (A0) strncpy(s->name, (const char *)rt_ptr(A0), sizeof(s->name) - 1);
     s->attr = A1; s->count = (int32_t)A2; s->max = (int32_t)A3;
     s->uid = k_obj_new(OBJ_SEMA, s);
@@ -482,7 +488,7 @@ static void hle_DeleteSema(RtCtx *c) {
     int n = k_waiters(WT_SEMA, s->uid, 0, w, MAX_WAITERS);
     for (int i = 0; i < n; i++) k_wake(w[i], (int32_t)SCE_ERR_WAIT_DELETE);
     k_obj_free(s->uid);
-    free(s);
+    rt_st_free(s);
     c->r[2] = 0;
     k_check_preempt();
     RET(0);
@@ -536,7 +542,7 @@ static void evf_consume(Evf *e, uint32_t pattern, uint32_t mode, uint32_t out_pt
     else if (mode & 0x20) e->bits &= ~pattern;
 }
 static void hle_CreateEventFlag(RtCtx *c) {
-    Evf *e = (Evf *)calloc(1, sizeof(*e));
+    Evf *e = (Evf *)rt_st_alloc(1, sizeof(*e));
     if (A0) strncpy(e->name, (const char *)rt_ptr(A0), sizeof(e->name) - 1);
     e->attr = A1; e->bits = e->init = A2;
     e->uid = k_obj_new(OBJ_EVF, e);
@@ -549,7 +555,7 @@ static void hle_DeleteEventFlag(RtCtx *c) {
     int n = k_waiters(WT_EVF, e->uid, 0, w, MAX_WAITERS);
     for (int i = 0; i < n; i++) k_wake(w[i], (int32_t)SCE_ERR_WAIT_DELETE);
     k_obj_free(e->uid);
-    free(e);
+    rt_st_free(e);
     c->r[2] = 0;
     k_check_preempt();
     RET(0);
@@ -613,14 +619,14 @@ static void hle_ReferEventFlagStatus(RtCtx *c) {
 typedef struct { char name[32]; uint32_t base, block, count, attr; uint8_t *used; int uid; } Fpl;
 
 static void hle_CreateFpl(RtCtx *c) {
-    Fpl *f = (Fpl *)calloc(1, sizeof(*f));
+    Fpl *f = (Fpl *)rt_st_alloc(1, sizeof(*f));
     if (A0) strncpy(f->name, (const char *)rt_ptr(A0), sizeof(f->name) - 1);
     f->attr = A2;
     f->block = (A3 + 3) & ~3u;
     f->count = T0;
     f->base = k_alloc(f->block * f->count, (f->attr & 0x4000) != 0, 0x100);
-    if (!f->base || !f->count) { free(f); RET(SCE_ERR_NO_MEMORY); }
-    f->used = (uint8_t *)calloc(f->count, 1);
+    if (!f->base || !f->count) { rt_st_free(f); RET(SCE_ERR_NO_MEMORY); }
+    f->used = (uint8_t *)rt_st_alloc(f->count, 1);
     f->uid = k_obj_new(OBJ_FPL, f);
     rt_log("[mem] FPL '%s': %u x %X bytes at %08X\n", f->name, f->count, f->block, f->base);
     RET(f->uid);
@@ -662,8 +668,8 @@ static void hle_DeleteFpl(RtCtx *c) {
     for (int i = 0; i < n; i++) k_wake(w[i], (int32_t)SCE_ERR_WAIT_DELETE);
     k_free(f->base);
     k_obj_free(f->uid);
-    free(f->used);
-    free(f);
+    rt_st_free(f->used);
+    rt_st_free(f);
     RET(0);
 }
 
@@ -679,7 +685,7 @@ static void hle_AllocPartitionMemory(RtCtx *c) {
         addr = k_alloc(size, type == 1 || type == 4, align);
     }
     if (!addr) RET(0x800200D9u);
-    MemBlockObj *b = (MemBlockObj *)calloc(1, sizeof(*b));
+    MemBlockObj *b = (MemBlockObj *)rt_st_alloc(1, sizeof(*b));
     b->addr = addr; b->size = size;
     if (A1) strncpy(b->name, (const char *)rt_ptr(A1), sizeof(b->name) - 1);
     int uid = k_obj_new(OBJ_BLOCK, b);
@@ -691,7 +697,7 @@ static void hle_FreePartitionMemory(RtCtx *c) {
     if (!b) RET(SCE_ERR_UNKNOWN_UID);
     k_free(b->addr);
     k_obj_free((int)A0);
-    free(b);
+    rt_st_free(b);
     RET(0);
 }
 static void hle_GetBlockHeadAddr(RtCtx *c) {

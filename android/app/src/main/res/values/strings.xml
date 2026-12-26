@@ -57,4 +57,13 @@
     <string name="close">Close</string>
     <string name="version">Version %1$s</string>
     <string name="status_not_bundled">This APK was built without this game.</string>
+    <string name="quick_title">Quick save</string>
+    <string name="quick_save">Save</string>
+    <string name="quick_load">Load</string>
+    <string name="quick_empty">empty</string>
+    <string name="quick_saved">Saved</string>
+    <string name="quick_loaded">Loaded</string>
+    <string name="quick_busy">Not now: a movie or a file is open. Try again in a moment.</string>
+    <string name="quick_other">This save is from another version of the app</string>
+    <string name="quick_failed">It did not work</string>
 </resources>

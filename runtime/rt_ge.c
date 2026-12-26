@@ -6,8 +6,11 @@
 
 #include "rt_ge_internal.h"
 #include "rt_frames.h"
+#include "rt_state.h"
 
+RT_STATE_BEGIN
 Ge ge;
+RT_STATE_END
 GeStats ge_stats;
 int rt_ge_skip_draw;
 int ge_setup_dirty = 1;

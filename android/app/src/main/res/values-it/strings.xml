@@ -52,4 +52,13 @@
     <string name="close">Chiudi</string>
     <string name="version">Versione %1$s</string>
     <string name="status_not_bundled">Questo APK è stato compilato senza questo gioco.</string>
+    <string name="quick_title">Salvataggio rapido</string>
+    <string name="quick_save">Salva</string>
+    <string name="quick_load">Carica</string>
+    <string name="quick_empty">vuoto</string>
+    <string name="quick_saved">Salvato</string>
+    <string name="quick_loaded">Caricato</string>
+    <string name="quick_busy">Non ora: un filmato o un file è aperto. Riprova tra poco.</string>
+    <string name="quick_other">Questo salvataggio è di un\'altra versione dell\'app</string>
+    <string name="quick_failed">Non riuscito</string>
 </resources>

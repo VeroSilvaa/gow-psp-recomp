@@ -22,6 +22,7 @@
 #include "psp_rt.h"
 #include "rt_gpu.h"
 #include "rt_live.h"
+#include "rt_state.h"
 
 int gow_main(int argc, char **argv);  /* rt_main.c */
 
@@ -183,6 +184,7 @@ static void *perf_main(void *arg) {
     char model[PROP_VALUE_MAX] = "", before[16] = "inicio";
     __system_property_get("ro.product.model", model);
     thread_loads(1.0, load);
+    uint64_t in0[5] = { 0 };
     for (;;) {
         usleep(1000000);
         uint64_t now = mono_us();
@@ -217,6 +219,11 @@ static void *perf_main(void *arg) {
         pthread_mutex_lock(&g_text_lock);
         memcpy(g_text, text, sizeof(g_text));
         pthread_mutex_unlock(&g_text_lock);
+        uint64_t in[5] = { atomic_load(&rt_live.disc_us), atomic_load(&rt_live.movie_us), atomic_load(&rt_live.events_us), atomic_load(&rt_live.acquire_us),
+                           atomic_load(&rt_live.sleep_us) };
+        if (g_csv_path[0]) printf("[esperas] disco %.0f ms, filme %.0f, eventos %.0f, tela %.0f, adiantado %.0f\n", (in[0] - in0[0]) / 1e3, (in[1] - in0[1]) / 1e3,
+                                  (in[2] - in0[2]) / 1e3, (in[3] - in0[3]) / 1e3, (in[4] - in0[4]) / 1e3);
+        memcpy(in0, in, sizeof(in));
         if (g_csv_path[0]) printf("[perf1s] %.1f fps alvo %d, %dx, CPU %.1f ms, GPU %.1f ms (%.0f%%), pior %.0f ms, jogo %.0f%%, som min %d ms falhas %d, atraso %.0f ms, pipelines %d, gargalo %s\n",
                fps, rate, scale, cpu, gpu, gpct, worst / 1000.0, load[T_GAME], least, dry, late, pipes, held);
         if (csv) {
@@ -276,6 +283,17 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char **argv) {
 /* --- called from Java ------------------------------------------------------------------------- */
 #define JAVA(name) JNIEXPORT JNICALL Java_com_gowpsp_android_GameActivity_##name
 static int axis(jfloat v) { return v < -1 ? -1000 : v > 1 ? 1000 : (int)(v * 1000); }
+
+/* quick save: what 1 saves, 2 loads; the result comes from nativeStateResult (0: not yet) */
+void JAVA(nativeState)(JNIEnv *env, jclass c, jint what, jstring path) {
+    (void)c;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!p) return;
+    rt_state_ask(what, p);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+}
+jint JAVA(nativeStateResult)(JNIEnv *env, jclass c) { (void)env; (void)c; return rt_state_result(); }
+void JAVA(nativePause)(JNIEnv *env, jclass c, jboolean on) { (void)env; (void)c; rt_state_pause(on); }
 
 void JAVA(nativeTouch)(JNIEnv *env, jclass c, jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry) {
     (void)env; (void)c;
