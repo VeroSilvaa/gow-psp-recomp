@@ -51,6 +51,7 @@ int rt_host_live(void);  /* played in a window, in real time (not a scripted run
  * live input in the window skips; scripted runs stay deterministic. */
 void rt_host_movie_playing(int on);
 void rt_host_movie_opened(int on);  /* the game has a movie player, made and not yet deleted: the display goes at the PSP's 60 Hz */
+void rt_host_movie_over(void);  /* its last picture was handed out, or the player skipped it */
 int rt_host_take_movie_skip(void);
 
 /* The display's refresh (rt_hle.c): 59.94 Hz, or --fps N. */

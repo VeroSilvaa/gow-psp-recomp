@@ -550,10 +550,40 @@ static void movie_rate(int on) {
     atomic_store(&rt_live.rate, on ? 60 : (int)(g_rate_after + 0.5));
 }
 
-void rt_host_movie_opened(int on) { if (rt_host_live()) movie_rate(on); }
+/* The games close a movie with some 160 ms of waits, the last picture standing still, and the level after it opens with its
+ * heaviest scene. Live, those waits are not slept through: the level shows up sooner, and the sound of that time, mixed
+ * ahead, is a cushion for the slow pictures to come. From the last picture on, once it had its time on the screen. */
+#define MOVIE_PICTURE_US 40000
+static int g_closing;  /* 1: the last picture is out, 2: the player is closed too */
+static int g_closing_guess;  /* only known by its pictures having stopped: Ghost of Sparta leaves its first movie before the end */
+static uint64_t g_closing_at, g_flip_at, g_movie_from, g_passed_us;  /* virtual time, but for the last */
+
+void rt_host_movie_over(void) {
+    if (!rt_host_live() || g_closing) return;
+    g_closing = 1;
+    g_closing_guess = 0;
+    g_closing_at = k_now;
+    g_passed_us = 0;
+}
+
+void rt_host_movie_opened(int on) {
+    if (!rt_host_live()) return;
+    if (on) g_closing = 0;
+    else if (g_closing) g_closing = 2;
+    movie_rate(on);
+}
+
+/* a picture is shown */
+static void closing_flip(void) {
+    g_flip_at = k_now;
+    if (g_closing == 1 && g_closing_guess) g_closing = 0;  /* it goes on */
+    if (g_closing != 2) return;
+    g_closing = 0;
+    rt_log("[host] %.0f ms of waits after the movie passed over\n", g_passed_us / 1000.0);
+}
 
 void rt_host_movie_playing(int on) {
-    if (on != g_movie_on) g_skip_req = 0;
+    if (on != g_movie_on) { g_skip_req = 0; g_movie_from = k_now; }
     g_movie_on = on;
 }
 
@@ -816,7 +846,13 @@ static void live_frame(void) {
     if (!g_auto) return;
     if (g_movie_rate) {  /* says nothing about the game, which starts from the lowest rate after it: levels open with their heaviest scenes */
         if (g_rate_at) { g_rate_at = 0; set_rate(k_rates[0]); }
-        tried_at = now;
+        /* and from a lower resolution: changing it with the GPU busy cost a Mali-G57 a picture of 190 ms */
+        if (!g_full_scale && rt_gpu_scale() > LEAST_SCALE) {
+            g_full_scale = rt_gpu_scale();
+            g_restore_us = 3000000;
+            auto_scale(LEAST_SCALE);
+        }
+        g_lowered_at = tried_at = now;
         t0 = 0;
         return;
     }
@@ -1024,6 +1060,7 @@ static int present_now(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t 
         SDL_RenderPresent(g_ren);
         pump();
     }
+    closing_flip();
     live_frame();
 #ifdef __ANDROID__
     return g_quit;  /* no title to write */
@@ -1070,6 +1107,16 @@ int rt_host_idle(uint64_t now_virt, uint64_t next_virt) {
     uint64_t wall = now_us();
     if (!g_anchored) { g_wall0 = wall; g_virt0 = now_virt; g_anchored = 1; }
     int64_t ahead = (int64_t)(g_wall0 + (next_virt - g_virt0)) - (int64_t)wall;
+    if (!g_closing && g_movie_on && g_movie_rate && next_virt > g_flip_at + MOVIE_PICTURE_US + 10000 && now_virt > g_movie_from + 1000000) {
+        rt_host_movie_over();
+        g_closing_guess = 1;
+    }
+    if (g_closing && next_virt > g_closing_at + 1000000) g_closing = 0;  /* a game that goes on in some other way */
+    if (g_closing && ahead > 0 && next_virt > g_flip_at + MOVIE_PICTURE_US) {
+        g_wall0 -= (uint64_t)ahead;
+        g_passed_us += (uint64_t)ahead;
+        ahead = 0;
+    }
     if (ahead > 0) {
         /* keep the window responsive during long waits */
         uint64_t asleep = now_us();
@@ -1235,6 +1282,7 @@ int rt_host_idle(uint64_t now_us, uint64_t next_us) { replay_skips(now_us, next_
 static int live_input(uint32_t *b, int *lx, int *ly, uint64_t now_us) { (void)b; (void)lx; (void)ly; (void)now_us; return 0; }
 void rt_host_movie_playing(int on) { (void)on; }
 void rt_host_movie_opened(int on) { (void)on; }
+void rt_host_movie_over(void) {}
 int rt_host_take_movie_skip(void) { return replay_movie_skip(); }
 void rt_host_rumble(float strength, int ms) { (void)strength; (void)ms; }
 #endif

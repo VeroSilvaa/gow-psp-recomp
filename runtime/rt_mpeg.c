@@ -732,6 +732,7 @@ static void check_skip(Mpeg *m) {
     m->skipped = 1;
     m->have_vau = m->have_aau = 0;
     rt_host_movie_playing(0);
+    rt_host_movie_over();
     rt_log("[mpeg] movie skipped after %u pictures\n", m->video_frames);
     if (m->next_packet == ring_packet) while (ring_packet(m)) {}
 }
@@ -750,6 +751,7 @@ static void hle_MpegGetAvcAu(RtCtx *c) {
         RET(ERR_NO_DATA);
     }
     write_au(A2, m->vau_pts, m->vau_dts, rt_r32(A2 + 16), (uint32_t)m->vau.len);
+    if (stream_done(m) && find_aud(&m->ves, 4) == (size_t)-1) rt_host_movie_over();  /* one more at most: the games leave it */
     if (A3) rt_w32(A3, 1);
     delay_us(DELAY_GET_AU);
     RET(0);
