@@ -767,6 +767,16 @@ static void rate_start(float refresh) {
     }
 }
 
+/* Where not even the lowest rate holds (smoke over the whole screen at 3x: 40 ms on a Mali-G57), the automatic rate gives
+ * up some resolution for a while, and takes it back once the full one would fit again. */
+#define LEAST_SCALE 2
+static int g_full_scale;  /* the one chosen, while a lower one is in use; else 0 */
+static uint64_t g_lowered_at, g_restore_us = 3000000;
+static void auto_scale(int s) {
+    rt_gpu_set_scale(s);
+    atomic_store(&rt_live.scale, rt_gpu_scale());
+}
+
 /* once per picture, on the game's thread */
 static void live_frame(void) {
     static uint64_t last, sleep0, acq0, t0, gpu0, behind0, work_sum, tried_at, retry_us = 5000000;
@@ -774,8 +784,8 @@ static void live_frame(void) {
     uint64_t now = now_us(), acq = atomic_load(&rt_live.acquire_us);
     int want = atomic_exchange(&rt_live.want_scale, 0);
     if (want) {
-        rt_gpu_set_scale(want);
-        atomic_store(&rt_live.scale, rt_gpu_scale());
+        auto_scale(want);
+        g_full_scale = 0;
         t0 = 0; retry_us = 5000000;
     }
     want = atomic_exchange(&rt_live.want_screen, 0);
@@ -787,6 +797,7 @@ static void live_frame(void) {
     want = atomic_exchange(&rt_live.want_rate, 0);
     if (want) {
         g_auto = want < 0;
+        if (!g_auto && g_full_scale) { auto_scale(g_full_scale); g_full_scale = 0; }
         if (g_auto) { g_rate_at = g_rate_top < 2 ? g_rate_top : 2; want = k_rates[g_rate_at]; }
         set_rate(want);
         printf("[host] frame rate: %d%s\n", want, g_auto ? " (automatic)" : "");
@@ -803,14 +814,40 @@ static void live_frame(void) {
     uint64_t due = 1000000u / (unsigned)atomic_load(&rt_live.rate);
     if (took > due + due / 4 && took - (slept < took ? slept : took) > due + due / 10) atomic_fetch_add(&rt_live.behind_us, took - due);
     if (!g_auto) return;
-    if (g_movie_rate) { t0 = 0; return; }  /* says nothing about the game */
+    if (g_movie_rate) {  /* says nothing about the game, which starts from the lowest rate after it: levels open with their heaviest scenes */
+        if (g_rate_at) { g_rate_at = 0; set_rate(k_rates[0]); }
+        tried_at = now;
+        t0 = 0;
+        return;
+    }
     if (!t0) { t0 = now; n = calm = bad = 0; work_sum = 0; gpu0 = atomic_load(&rt_live.gpu_us); behind0 = atomic_load(&rt_live.behind_us); return; }
     n++;
     work_sum += work;
-    if (now - t0 < 500000 || n < 8) return;
+    if (now - t0 < 200000 || n < 5) return;
     double cpu = work_sum / 1000.0 / n, gpu = (atomic_load(&rt_live.gpu_us) - gpu0) / 1000.0 / n, cost = cpu > gpu ? cpu : gpu;
+    int too_much = gpu > 1000.0 / k_rates[0] * 0.93, scale = rt_gpu_scale();  /* for any rate: no time to lose */
+    if (!too_much && (now - t0 < 500000 || n < 8)) return;
     double period = 1000.0 / k_rates[g_rate_at], behind = (double)(atomic_load(&rt_live.behind_us) - behind0) / (double)(now - t0);
     t0 = now; n = 0; work_sum = 0; gpu0 = atomic_load(&rt_live.gpu_us); behind0 = atomic_load(&rt_live.behind_us);
+    if (too_much && scale > LEAST_SCALE) {
+        if (!g_full_scale) g_full_scale = scale;
+        g_restore_us = g_lowered_at && now - g_lowered_at < g_restore_us + 5000000 ? (g_restore_us * 2 > 60000000 ? 60000000 : g_restore_us * 2) : 3000000;
+        g_lowered_at = now;
+        calm = bad = 0;
+        auto_scale(scale - 1);
+        if (g_rate_at) { g_rate_at = 0; tried_at = now; set_rate(k_rates[0]); }
+        t0 = 0;
+        return;
+    }
+    if (g_full_scale) {  /* resolution first, then the rate; tried, not worked out: a chip with time to spare slows down */
+        calm = gpu < 1000.0 / k_rates[0] * 0.55 ? calm + 1 : 0;
+        if (calm < 3 || now - g_lowered_at < g_restore_us) return;
+        calm = 0;
+        auto_scale(scale + 1);
+        if (scale + 1 >= g_full_scale) g_full_scale = 0;
+        t0 = 0;
+        return;
+    }
     if (cost > period * 0.97 || behind > 0.03) {
         calm = 0;
         if (++bad < 2 && cost < period * 1.3) return;
